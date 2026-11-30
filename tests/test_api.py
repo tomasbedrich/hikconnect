@@ -1398,3 +1398,14 @@ class TestSnapshot:
             )
             with pytest.raises(SnapshotError, match="Unexpected capture response"):
                 await api.get_snapshot(DEVICE_SERIAL, 1)
+
+
+async def test_answer_call_sends_username_as_handler(api, valid_login_response):
+    """The app identifies who answers by the account username, not the login (e-mail)."""
+    with aioresponses() as mock:
+        mock.post("https://api.hik-connect.com/v3/users/login/v2", payload=valid_login_response)
+        await api.login("foobar@example.com", "password")
+        url = f"{api.BASE_URL}/v3/devconfig/v1/call/D12345678/operation?cmdId=2&handler=foobar"
+        mock.put(url, payload={"data": '{\t"apiId":\t3,\t"rc":\t1}', "meta": {"code": 200}})
+        await api.answer_call("D12345678")
+        assert any(str(u) == url for (_, u) in mock.requests)

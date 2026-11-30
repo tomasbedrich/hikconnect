@@ -78,6 +78,7 @@ class HikConnect:
 
     def __init__(self):
         self._refresh_session_id = None
+        self._username = None
         self.login_valid_until = None
         self.client = _HikConnectClient()
         self._call_status_client = ClientSession(raise_for_status=True)
@@ -145,6 +146,8 @@ class HikConnect:
             self.BASE_URL = f"https://{regional_domain}"
 
         self._handle_login_response(session_id, refresh_session_id)
+        # the app sends it as the handler of call operations, the login can be an e-mail
+        self._username = (res_json.get("loginUser") or {}).get("username") or username
 
         log.info("Login successful as username '%s'", username)
 
@@ -967,7 +970,8 @@ class HikConnect:
         The `device_serial` parameter can be obtained from `get_devices()` and/or `get_cameras()`.
         """
         async with self.client.put(
-            f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/operation?cmdId=2"
+            f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/operation",
+            params={"cmdId": 2, "handler": self._username or ""},
         ) as res:
             res_json = await res.json()
         log.debug("Got answer_call response '%s'", res_json)
@@ -980,7 +984,8 @@ class HikConnect:
         The `device_serial` parameter can be obtained from `get_devices()` and/or `get_cameras()`.
         """
         async with self.client.put(
-            f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/operation?cmdId=3"
+            f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/operation",
+            params={"cmdId": 3, "handler": self._username or ""},
         ) as res:
             res_json = await res.json()
         log.debug("Got cancel_call response '%s'", res_json)
@@ -993,7 +998,8 @@ class HikConnect:
         The `device_serial` parameter can be obtained from `get_devices()` and/or `get_cameras()`.
         """
         async with self.client.put(
-            f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/operation?cmdId=5"
+            f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/operation",
+            params={"cmdId": 5, "handler": self._username or ""},
         ) as res:
             res_json = await res.json()
         log.debug("Got hangup_call response '%s'", res_json)
