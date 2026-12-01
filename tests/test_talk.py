@@ -34,6 +34,7 @@ class FakeTts:
         self.closed = asyncio.Event()
 
     async def __aenter__(self):
+        # pylint: disable=attribute-defined-outside-init
         self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
         self.port = self.server.sockets[0].getsockname()[1]
         return self
@@ -118,7 +119,7 @@ async def test_server_closes_connection():
                 msg(1, 2, 0)
             )  # the fake server ends on a stop message
             with pytest.raises(StreamError, match="closed"):
-                [p async for p in session.received()]
+                _ = [p async for p in session.received()]
 
 
 @pytest.mark.parametrize(
@@ -147,11 +148,11 @@ async def test_redirect():
         await target.closed.wait()
     (start,) = first.messages
     first_start, stop = target.messages
-    assert START_RE.fullmatch(first_start[3])["url"] == new_url.encode() + b"&tls=0"
+    assert START_RE.fullmatch(first_start[3])["url"] == new_url.encode() + b"&tls=0"  # type: ignore[index]
     # the session keeps its timestamp and UUID
     assert (
-        START_RE.fullmatch(start[3])["uuid"]
-        == START_RE.fullmatch(first_start[3])["uuid"]
+        START_RE.fullmatch(start[3])["uuid"]  # type: ignore[index]
+        == START_RE.fullmatch(first_start[3])["uuid"]  # type: ignore[index]
     )
     assert stop == (1, 2, 0, new_url.encode())
 
@@ -261,7 +262,7 @@ async def test_api_talk():
             )
             async with api.talk("X", 3) as session:
                 assert session.codec == 2
-    url = START_RE.fullmatch(tts.messages[0][3])["url"].decode()
+    url = START_RE.fullmatch(tts.messages[0][3])["url"].decode()  # type: ignore[index]
     assert url == (
         f"tts://127.0.0.1:{tts.port}/talk?dev=X&chann=3&encodetype=1&authssn=ut.1"
         "&cln=55&talktype=0&tls=0"
