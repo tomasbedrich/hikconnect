@@ -6,18 +6,21 @@ import json
 import logging
 import socket
 import time
+import uuid
 from base64 import b64decode, urlsafe_b64decode
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from functools import partial
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
+from xml.etree import ElementTree
 
-from aiohttp import ClientSession
+from aiohttp import ClientSession, ClientTimeout
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from hikconnect import stream
 from hikconnect.exceptions import (
     DeviceOffline,
+    IsapiError,
     LoginError,
     SnapshotError,
     StreamError,
@@ -74,6 +77,14 @@ class HikConnect:
         "devNo": "device_number",
         "devType": "device_type",
         "lockNum": "lock_number",
+    }
+
+    ISAPI_TIMEOUT = ClientTimeout(total=15)
+    # reasons reported by indoor stations, see DeviceSettingServiceImpl of the app
+    ISAPI_ERROR_MESSAGES = {
+        "noSetAlarmPassword": "set the arm/disarm password on the indoor station first",
+        "1073770505": "set the arm/disarm password on the indoor station first",
+        "1073784445": "enable the alarm function on the indoor station first",
     }
 
     def __init__(self):
@@ -241,7 +252,9 @@ class HikConnect:
             "wifi_signal": wifi_signal,
             "update_available": cls._parse_update_available(status),
             "is_encrypted": cls._parse_is_encrypted(status),
-            "talk": cls._parse_talk(device),
+            "talk": cls._parse_support(device, "2"),
+            "relays": cls._parse_support(device, "501"),
+            "is_intercom": device.get("deviceSubCategory") == "VIS",
         }
 
     @staticmethod
@@ -267,11 +280,12 @@ class HikConnect:
         return bool(value) if value is not None else None
 
     @staticmethod
-    def _parse_talk(device):
-        # capability "support_talk" (id 2): 0 = none, 1 = full duplex, 3 = push to talk
+    def _parse_support(device, capability):
+        # "2" = support_talk: 0 = none, 1 = full duplex, 3 = push to talk
         # (StreamConst.TALK_FULL_DUPLEX / TALK_HALF_DUPLEX of the app)
+        # "501" = support_relaycontrol_num: number of relays
         try:
-            return int(json.loads(device["supportExt"]).get("2", 0))
+            return int(json.loads(device["supportExt"]).get(capability, 0))
         except (KeyError, TypeError, ValueError):
             return 0
 
@@ -658,6 +672,176 @@ class HikConnect:
             channel_number,
             lock_index,
         )
+
+    # ------------------------------------------------------------------
+    # Relays, alarm and scenes of indoor stations (ISAPI relayed by the cloud)
+    # ------------------------------------------------------------------
+
+    async def get_relays(self, device_serial: str, count: int) -> list[dict]:
+        """
+        Get relays of an indoor station.
+
+        The `count` is the `relays` item of `get_devices()` response.
+
+        Each relay has `id`, `name` (may be empty), `is_on` (None if the device doesn't know)
+        and `duration` - the number of seconds after which the relay turns itself off,
+        0 if it stays on.
+        """
+        cond = {
+            "searchID": uuid.uuid4().hex,
+            "maxResults": count,
+            "searchResultPosition": 0,
+            "outputModuleNo": 0,
+        }
+        res = await self._isapi(
+            device_serial,
+            "POST /ISAPI/SecurityCP/status/outputStatus?format=json",
+            json.dumps({"OutputCond": cond}),
+            api_key="100067",
+        )
+        try:
+            outputs = [item["Output"] for item in res["OutputSearch"]["OutputList"]]
+            return [
+                {
+                    # the app controls relays by their position in the list too
+                    "id": position,
+                    "name": output.get("name") or "",
+                    "is_on": {"on": True, "off": False}.get(output.get("status")),
+                    "duration": (
+                        0
+                        if output.get("durationConstOutputEnable")
+                        else int(output.get("duration") or 0)
+                    ),
+                }
+                for position, output in enumerate(outputs)
+            ]
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise IsapiError(f"Unexpected relay status: {res!r}") from exc
+
+    async def set_relay(self, device_serial: str, relay_id: int, is_on: bool):
+        """Turn a relay of an indoor station on or off."""
+        await self._isapi(
+            device_serial,
+            f"PUT /ISAPI/SecurityCP/control/outputs/{relay_id}?format=json",
+            json.dumps({"OutputsCtrl": {"switch": "open" if is_on else "close"}}),
+            api_key="100014",
+        )
+        log.info("Set relay '%d' of device '%s'", relay_id, device_serial)
+
+    async def get_intercom_capabilities(self, device_serial: str) -> dict:
+        """Find out if an intercom has an alarm and scenes."""
+        res = await self._isapi(device_serial, "GET /ISAPI/VideoIntercom/capabilities")
+        return {
+            "alarm": res.get("isSupportAlarmControlByPhone") == "true",
+            "scenes": res.get("isSupportSceneManage") == "true",
+        }
+
+    async def is_alarm_armed(self, device_serial: str) -> bool:
+        """Get the alarm state of an indoor station."""
+        res = await self._isapi(
+            device_serial, "GET /ISAPI/SecurityCP/AlarmControlByPhone", " "
+        )
+        try:
+            return {"setupAlarm": True, "closeAlarm": False}[res["commandType"]]
+        except KeyError as exc:
+            raise IsapiError(f"Unexpected alarm state: {res!r}") from exc
+
+    async def set_alarm_armed(self, device_serial: str, is_armed: bool):
+        """Arm or disarm the alarm of an indoor station, see also `set_scene()`."""
+        command = "setupAlarm" if is_armed else "closeAlarm"
+        await self._isapi(
+            device_serial,
+            "PUT /ISAPI/SecurityCP/AlarmControlByPhone",
+            " <AlarmControlByPhoneCfg>"
+            f"<commandType>{command}</commandType>"
+            "</AlarmControlByPhoneCfg>",
+        )
+        log.info("Sent '%s' to device '%s'", command, device_serial)
+
+    async def get_scene(self, device_serial: str) -> int:
+        """Get the scene of an indoor station: 1 = stay, 2 = away, 3 = sleep, 4 = custom."""
+        res = await self._isapi(
+            device_serial, "GET /ISAPI/VideoIntercom/scene/nowMode?format=json"
+        )
+        try:
+            return int(res["SceneNowMode"]["sceneId"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise IsapiError(f"Unexpected scene: {res!r}") from exc
+
+    async def set_scene(self, device_serial: str, scene_id: int):
+        """Set the scene of an indoor station, i.e. which zones are guarded when armed."""
+        await self._isapi(
+            device_serial,
+            "PUT /ISAPI/VideoIntercom/scene/nowMode?format=json",
+            json.dumps({"SceneNowMode": {"sceneId": scene_id}}),
+        )
+        log.info("Set scene '%d' of device '%s'", scene_id, device_serial)
+
+    async def _isapi(
+        self, device_serial: str, request: str, body: str = "", api_key: str = ""
+    ) -> dict[str, Any]:
+        """
+        Send an ISAPI request to a device through the cloud.
+
+        The cloud has two endpoints for this (with and without `api_key`).
+        Use the same one as the app does for given request.
+        """
+        data = f"{request}\r\n{body}"
+        if api_key:
+            url = f"{self.BASE_URL}/v3/userdevices/v1/isapi"
+            form = {"deviceSerial": device_serial, "apiKey": api_key, "apiData": data}
+        else:
+            url = f"{self.BASE_URL}/api/device/isapi"
+            form = {
+                "subSerial": device_serial,
+                "cmdId": "19713",
+                "transmissionData": data,
+            }
+        log.debug("Sending ISAPI request %r to device '%s'", data, device_serial)
+        async with self.client.post(url, data=form, timeout=self.ISAPI_TIMEOUT) as res:
+            text = await res.text()
+        log.debug("Got response %r to ISAPI request '%s'", text, request)
+        try:
+            res_json = json.loads(text)
+        except ValueError as exc:
+            raise IsapiError(f"Malformed cloud response: {text!r}") from exc
+
+        if api_key:
+            is_ok = (res_json.get("meta") or {}).get("code") == 200
+        else:
+            is_ok = str(res_json.get("resultCode")) == "0"
+        if not is_ok:
+            raise IsapiError(f"ISAPI request '{request}' failed: {res_json!r}")
+
+        parsed = self._parse_isapi(res_json.get("data"))
+        self._check_isapi_status(request, parsed)
+        return parsed
+
+    @classmethod
+    def _check_isapi_status(cls, request, parsed):
+        for key in ("errorMsg", "errorCode"):
+            if message := cls.ISAPI_ERROR_MESSAGES.get(str(parsed.get(key))):
+                raise IsapiError(message)
+        status = parsed.get("statusCode")
+        # every write is confirmed by the device, reads have the status only if they fail
+        if str(status) != "1" and (status is not None or request.startswith("PUT")):
+            raise IsapiError(f"Device rejected ISAPI request '{request}': {parsed!r}")
+
+    @staticmethod
+    def _parse_isapi(data) -> dict[str, Any]:
+        """Parse JSON, or direct children of the XML root (no request needs more)."""
+        try:
+            if data.lstrip().startswith("<"):
+                root = ElementTree.fromstring(data.strip())
+                return {el.tag.split("}")[-1]: (el.text or "").strip() for el in root}
+            parsed = json.loads(data)
+        except (AttributeError, ValueError, ElementTree.ParseError) as exc:
+            raise IsapiError(f"Malformed ISAPI response: {data!r}") from exc
+        if not isinstance(parsed, dict):
+            raise IsapiError(f"Malformed ISAPI response: {data!r}")
+        return parsed
+
+    # ------------------------------------------------------------------
 
     async def get_snapshot(
         self,

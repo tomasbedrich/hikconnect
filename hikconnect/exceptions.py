@@ -14,6 +14,10 @@ class UnlockError(HikConnectError):
     pass
 
 
+class IsapiError(HikConnectError):
+    pass
+
+
 class SnapshotError(HikConnectError):
     pass
 

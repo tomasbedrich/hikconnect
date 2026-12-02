@@ -48,6 +48,21 @@ async with HikConnect() as api:
     # Unlock device
     await api.unlock(my_device_serial, 1)
     
+    # Relays of an indoor station
+    relays = await api.get_relays(my_device_serial, devices[0]["relays"])
+    print(relays)
+    # [{'id': 0, 'name': 'Gate', 'is_on': False, 'duration': 5}]
+    await api.set_relay(my_device_serial, relays[0]["id"], True)
+
+    # Alarm and scenes (1 = stay, 2 = away, 3 = sleep, 4 = custom) of an indoor station
+    capabilities = await api.get_intercom_capabilities(my_device_serial)
+    print(capabilities)
+    # {'alarm': True, 'scenes': True}
+    await api.set_scene(my_device_serial, 3)
+    await api.set_alarm_armed(my_device_serial, True)
+    print(await api.is_alarm_armed(my_device_serial), await api.get_scene(my_device_serial))
+    # True 3
+
     # Cancel call for device
     await api.cancel_call(my_device_serial)
 

@@ -1,4 +1,5 @@
 # pylint: disable=too-many-lines
+import json
 from typing import Any
 
 import pytest
@@ -7,7 +8,7 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from hikconnect.api import DeviceOffline, HikConnect, LoginError, UnlockError
-from hikconnect.exceptions import SnapshotError
+from hikconnect.exceptions import IsapiError, SnapshotError
 
 pytestmark = pytest.mark.asyncio
 
@@ -1414,3 +1415,159 @@ async def test_answer_call_sends_username_as_handler(api, valid_login_response):
         )
         await api.answer_call("D12345678")
         assert any(str(u) == url for (_, u) in mock.requests)  # type: ignore[union-attr]
+
+
+ISAPI_V2_URL = f"{BASE_URL}/api/device/isapi"
+ISAPI_V3_URL = f"{BASE_URL}/v3/userdevices/v1/isapi"
+ISAPI_OK = '{"statusCode": 1, "statusString": "OK", "subStatusCode": "ok"}'
+ISAPI_OK_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<ResponseStatus version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">\n'
+    "<requestURL>/ISAPI</requestURL>\n<statusCode>1</statusCode>\n</ResponseStatus>"
+)
+
+
+def _sent_form(mock):
+    ((call,),) = mock.requests.values()
+    return call.kwargs["data"]
+
+
+class TestIntercom:
+    """Formats come from the app and ISAPI docs, none of them was captured from a device."""
+
+    @pytest.mark.parametrize(
+        "support_ext, relays", [('{"501":"2"}', 2), ("{}", 0), (None, 0)]
+    )
+    async def test_relay_count(self, api, get_devices_response, support_ext, relays):
+        get_devices_response["deviceInfos"][0]["supportExt"] = support_ext
+        with aioresponses() as mock:
+            mock.get(URL, payload=get_devices_response)
+            devices = [device async for device in api.get_devices()]
+        assert devices[0]["relays"] == relays
+        assert devices[0]["is_intercom"] is True
+
+    async def test_get_relays(self, api):
+        outputs = [
+            {"id": 7, "name": "Gate", "status": "off", "duration": 5},
+            {"status": "on", "duration": 5, "durationConstOutputEnable": True},
+            {"name": "Garage", "status": "offline"},
+        ]
+        data = {"OutputSearch": {"OutputList": [{"Output": o} for o in outputs]}}
+        with aioresponses() as mock:
+            mock.post(
+                ISAPI_V3_URL,
+                payload={"meta": {"code": 200}, "data": json.dumps(data)},
+            )
+            relays = await api.get_relays(DEVICE_SERIAL, 3)
+            form = _sent_form(mock)
+        assert relays == [
+            {"id": 0, "name": "Gate", "is_on": False, "duration": 5},
+            {"id": 1, "name": "", "is_on": True, "duration": 0},
+            {"id": 2, "name": "Garage", "is_on": None, "duration": 0},
+        ]
+        assert form["deviceSerial"] == DEVICE_SERIAL
+        request, body = form["apiData"].split("\r\n")
+        assert request == "POST /ISAPI/SecurityCP/status/outputStatus?format=json"
+        assert json.loads(body)["OutputCond"]["maxResults"] == 3
+
+    @pytest.mark.parametrize("is_on, switch", [(True, "open"), (False, "close")])
+    async def test_set_relay(self, api, is_on, switch):
+        with aioresponses() as mock:
+            mock.post(ISAPI_V3_URL, payload={"meta": {"code": 200}, "data": ISAPI_OK})
+            await api.set_relay(DEVICE_SERIAL, 1, is_on)
+            assert _sent_form(mock) == {
+                "deviceSerial": DEVICE_SERIAL,
+                "apiKey": "100014",
+                "apiData": "PUT /ISAPI/SecurityCP/control/outputs/1?format=json\r\n"
+                '{"OutputsCtrl": {"switch": "%s"}}' % switch,
+            }
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"meta": {"code": 2009}},
+            {"meta": {"code": 200}},
+            {"meta": {"code": 200}, "data": ""},
+            {"meta": {"code": 200}, "data": "[]"},
+            {"meta": {"code": 200}, "data": "{}"},
+            {"meta": {"code": 200}, "data": '{"statusCode": 4}'},
+        ],
+    )
+    async def test_set_relay_failure(self, api, payload):
+        with aioresponses() as mock:
+            mock.post(ISAPI_V3_URL, payload=payload)
+            with pytest.raises(IsapiError):
+                await api.set_relay(DEVICE_SERIAL, 0, True)
+
+    async def test_malformed_cloud_response(self, api):
+        with aioresponses() as mock:
+            mock.post(ISAPI_V2_URL, body="<html>")
+            with pytest.raises(IsapiError):
+                await api.get_scene(DEVICE_SERIAL)
+
+    async def test_capabilities(self, api):
+        data = (
+            '<VideoIntercomCap xmlns="http://www.isapi.org/ver20/XMLSchema">'
+            "<isSupportAlarmControlByPhone>true</isSupportAlarmControlByPhone>"
+            "<isSupportSceneManage>false</isSupportSceneManage></VideoIntercomCap>"
+        )
+        with aioresponses() as mock:
+            mock.post(ISAPI_V2_URL, payload={"resultCode": "0", "data": data})
+            res = await api.get_intercom_capabilities(DEVICE_SERIAL)
+        assert res == {"alarm": True, "scenes": False}
+
+    @pytest.mark.parametrize(
+        "command, expected", [("setupAlarm", True), ("closeAlarm", False)]
+    )
+    async def test_alarm(self, api, command, expected):
+        cfg = (
+            f"<AlarmControlByPhoneCfg><commandType>{command}</commandType>"
+            "</AlarmControlByPhoneCfg>"
+        )
+        with aioresponses() as mock:
+            mock.post(ISAPI_V2_URL, payload={"resultCode": 0, "data": cfg})
+            assert await api.is_alarm_armed(DEVICE_SERIAL) is expected
+        with aioresponses() as mock:
+            mock.post(ISAPI_V2_URL, payload={"resultCode": 0, "data": ISAPI_OK_XML})
+            await api.set_alarm_armed(DEVICE_SERIAL, expected)
+            assert _sent_form(mock) == {
+                "subSerial": DEVICE_SERIAL,
+                "cmdId": "19713",
+                "transmissionData": "PUT /ISAPI/SecurityCP/AlarmControlByPhone\r\n "
+                + cfg,
+            }
+
+    async def test_unknown_alarm_state(self, api):
+        data = "<AlarmControlByPhoneCfg></AlarmControlByPhoneCfg>"
+        with aioresponses() as mock:
+            mock.post(ISAPI_V2_URL, payload={"resultCode": 0, "data": data})
+            with pytest.raises(IsapiError):
+                await api.is_alarm_armed(DEVICE_SERIAL)
+
+    @pytest.mark.parametrize(
+        "error, message",
+        [
+            ("<errorMsg>noSetAlarmPassword</errorMsg>", "password"),
+            ("<errorCode>1073770505</errorCode>", "password"),
+            ("<errorCode>1073784445</errorCode>", "enable the alarm"),
+            ("<errorCode>1</errorCode>", "rejected"),
+        ],
+    )
+    async def test_alarm_errors(self, api, error, message):
+        data = f"<ResponseStatus><statusCode>4</statusCode>{error}</ResponseStatus>"
+        with aioresponses() as mock:
+            mock.post(ISAPI_V2_URL, payload={"resultCode": 0, "data": data})
+            with pytest.raises(IsapiError, match=message):
+                await api.set_alarm_armed(DEVICE_SERIAL, True)
+
+    async def test_scene(self, api):
+        data = '{"SceneNowMode": {"sceneId": 3}}'
+        with aioresponses() as mock:
+            mock.post(ISAPI_V2_URL, payload={"resultCode": 0, "data": data})
+            assert await api.get_scene(DEVICE_SERIAL) == 3
+        with aioresponses() as mock:
+            mock.post(ISAPI_V2_URL, payload={"resultCode": 0, "data": ISAPI_OK})
+            await api.set_scene(DEVICE_SERIAL, 3)
+            assert _sent_form(mock)["transmissionData"] == (
+                f"PUT /ISAPI/VideoIntercom/scene/nowMode?format=json\r\n{data}"
+            )
