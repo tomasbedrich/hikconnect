@@ -1597,7 +1597,7 @@ async def test_push_credentials(api, valid_login_response):
     assert credentials == (
         "lbs.x",
         8666,
-        "MOBILE:HikConnect:foobar:deadbeef",
+        "MOBILE:HikConnect2022:foobar:deadbeef",
         session_id,
     )
 

@@ -36,12 +36,14 @@ log = logging.getLogger(__name__)
 
 class _HikConnectClient(ClientSession):
     FEATURE_CODE = "deadbeef"  # any non-empty hex string works
+    APP_ID = "HikConnect2022"  # BuildConfig.PUSH_TYPE of the app, also the push app type
 
     def __init__(self):
         headers = {
             "clientType": "55",
             "lang": "en-US",
             "featureCode": self.FEATURE_CODE,
+            "appId": self.APP_ID,
         }
         super().__init__(raise_for_status=True, headers=headers)
 
@@ -1210,9 +1212,8 @@ class HikConnect:
             await self.register_push()
             host, port = await self.get_push_server()
             # ezdevsdk_mobile_init, the app sends its hardware code also as the featureCode
-            subserial = (
-                f"MOBILE:HikConnect:{self._user_id}:{_HikConnectClient.FEATURE_CODE}"
-            )
+            client = _HikConnectClient
+            subserial = f"MOBILE:{client.APP_ID}:{self._user_id}:{client.FEATURE_CODE}"
             return host, port, subserial, self.client.headers["sessionId"]
 
         return Push(credentials, on_message, state, on_state)
