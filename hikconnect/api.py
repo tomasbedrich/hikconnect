@@ -764,6 +764,11 @@ class HikConnect:
             device_serial, "GET /ISAPI/VideoIntercom/scene/nowMode?format=json"
         )
         try:
+            if "nowMode" in res:
+                # some firmwares answer with a scene name, e.g. DS-KH6320-WTE1 V2.1.2 (#87)
+                return {"atHome": 1, "goOut": 2, "goToBed": 3, "custom": 4}[
+                    res["nowMode"]
+                ]
             return int(res["SceneNowMode"]["sceneId"])
         except (KeyError, TypeError, ValueError) as exc:
             raise IsapiError(f"Unexpected scene: {res!r}") from exc

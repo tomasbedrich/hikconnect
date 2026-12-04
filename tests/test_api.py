@@ -1571,3 +1571,20 @@ class TestIntercom:
             assert _sent_form(mock)["transmissionData"] == (
                 f"PUT /ISAPI/VideoIntercom/scene/nowMode?format=json\r\n{data}"
             )
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [('{"nowMode": "atHome"}', 1), ('{"nowMode": "goToBed"}', 3)],
+    )
+    async def test_scene_name(self, api, data, expected):
+        with aioresponses() as mock:
+            mock.post(ISAPI_V2_URL, payload={"resultCode": 0, "data": data})
+            assert await api.get_scene(DEVICE_SERIAL) == expected
+
+    async def test_unknown_scene_name(self, api):
+        with aioresponses() as mock:
+            mock.post(
+                ISAPI_V2_URL, payload={"resultCode": 0, "data": '{"nowMode": "x"}'}
+            )
+            with pytest.raises(IsapiError):
+                await api.get_scene(DEVICE_SERIAL)
