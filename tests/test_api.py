@@ -1,15 +1,18 @@
 # pylint: disable=too-many-lines
 import json
+from base64 import b64decode, b64encode
 from typing import Any
 
 import pytest
 import yarl
 from aioresponses import aioresponses
-from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives import padding, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from hikconnect.api import DeviceOffline, HikConnect, LoginError, UnlockError
-from hikconnect.exceptions import IsapiError, PushError, SnapshotError
+from hikconnect.exceptions import IsapiError, SnapshotError
 
 pytestmark = pytest.mark.asyncio
 
@@ -19,6 +22,21 @@ async def api():
     api = HikConnect()
     yield api
     await api.close()
+
+
+FEATURE_CODE = "4f41243847da693a4f356c0486114bc6"
+LOGIN_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+def mock_login_v6(mock, payload, base="https://api.hik-connect.com", **kwargs):
+    public_key = LOGIN_KEY.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    mock.get(
+        f"{base}/v3/users/publickey",
+        payload={"meta": {"code": 200}, "publicKey": b64encode(public_key).decode()},
+    )
+    mock.post(f"{base}/v3/users/login/v6", payload=payload, **kwargs)
 
 
 @pytest.fixture
@@ -83,18 +101,24 @@ class TestLogin:
     def _login_response_callback(
         self, url, **kwargs
     ):  # pylint: disable=unused-argument
-        expected_body = {
+        data = dict(kwargs["data"])
+        password = LOGIN_KEY.decrypt(b64decode(data.pop("password")), PKCS1v15())
+        password_md5, timestamp = password.decode().split(",")
+        assert password_md5 == "bf41b974714299201b377a9ab78cf293"
+        assert timestamp.isdigit()
+        assert data == {
             "account": "username",
-            "password": "bf41b974714299201b377a9ab78cf293",
+            "featureCode": FEATURE_CODE,
+            "redirect": "1",
+            "checkSign": "true",
+            "pushRegisterJson": '[{"channel":99}]',
+            "pushExtJson": '{"language":"default"}',
         }
-        assert kwargs["data"] == expected_body
 
     async def test_successful_login(self, api, valid_login_response):
         with aioresponses() as mock:
-            mock.post(
-                "https://api.hik-connect.com/v3/users/login/v2",
-                payload=valid_login_response,
-                callback=self._login_response_callback,
+            mock_login_v6(
+                mock, valid_login_response, callback=self._login_response_callback
             )
             assert api.login_valid_until is None
             await api.login("username", "password-utf-8-žluťoučký")
@@ -102,20 +126,36 @@ class TestLogin:
             assert (
                 api.is_refresh_login_needed()
             ), "Should be True because of old timestamp"
+        assert api.client.headers["userId"] == "foobar"
+
+    async def test_login_v2_without_public_key(self, api, valid_login_response):
+        with aioresponses() as mock:
+            mock.get("https://api.hik-connect.com/v3/users/publickey", status=404)
+            mock.post(
+                "https://api.hik-connect.com/v3/users/login/v2",
+                payload=valid_login_response,
+            )
+            await api.login("username", "password-utf-8-žluťoučký")
+            request = (mock.requests or {})[
+                ("POST", yarl.URL("https://api.hik-connect.com/v3/users/login/v2"))
+            ][0]
+        assert request.kwargs["data"] == {
+            "account": "username",
+            "password": "bf41b974714299201b377a9ab78cf293",
+        }
+        assert api.login_valid_until is not None
 
     @pytest.mark.parametrize("code", [1013, 1226])
     async def test_failed_login(self, api, code):
         with aioresponses() as mock:
-            mock.post(
-                "https://api.hik-connect.com/v3/users/login/v2",
-                payload={"meta": {"code": code}},
-            )
+            mock_login_v6(mock, {"meta": {"code": code}})
             with pytest.raises(LoginError, match=".*wrong username/password.*"):
                 await api.login("username", "wrong_password")
             assert api.login_valid_until is None
 
     async def test_failed_login_unknown_code(self, api):
         with aioresponses() as mock:
+            mock_login_v6(mock, {"meta": {"code": 9998}})
             mock.post(
                 "https://api.hik-connect.com/v3/users/login/v2",
                 payload={"meta": {"code": 9999, "message": "nope"}},
@@ -126,19 +166,22 @@ class TestLogin:
 
     async def test_failed_login_captcha(self, api):
         with aioresponses() as mock:
-            mock.post(
-                "https://api.hik-connect.com/v3/users/login/v2",
-                payload={"meta": {"code": 1015}},
-            )
+            mock_login_v6(mock, {"meta": {"code": 1015}})
             with pytest.raises(LoginError, match=".*CAPTCHA.*"):
                 await api.login("username", "password")
             assert api.login_valid_until is None
 
+    async def test_failed_login_terminal_binding(self, api):
+        with aioresponses() as mock:
+            mock_login_v6(mock, {"meta": {"code": 6002}})
+            with pytest.raises(LoginError, match=".*terminal binding.*"):
+                await api.login("username", "password")
+
     async def test_switch_api_domain(self, api, valid_login_response):
         with aioresponses() as mock:
-            mock.post(
-                "https://api.hik-connect.com/v3/users/login/v2",
-                payload={
+            mock_login_v6(
+                mock,
+                {
                     "meta": {
                         "code": 1100,
                         "message": "客户端需要重定向用户请求域名(海外)",
@@ -152,9 +195,8 @@ class TestLogin:
                     },
                 },
             )
-            mock.post(
-                "https://apiius.hik-connect.com/v3/users/login/v2",
-                payload=valid_login_response,
+            mock_login_v6(
+                mock, valid_login_response, base="https://apiius.hik-connect.com"
             )
             assert api.login_valid_until is None
             assert api.BASE_URL == "https://api.hik-connect.com"
@@ -166,10 +208,7 @@ class TestLogin:
         self, api, valid_login_response
     ):
         with aioresponses() as mock:
-            mock.post(
-                "https://api.hik-connect.com/v3/users/login/v2",
-                payload=valid_login_response,
-            )
+            mock_login_v6(mock, valid_login_response)
             await api.login("username", "password")
 
         assert api.BASE_URL == "https://apiieu.hik-connect.com"
@@ -188,6 +227,15 @@ class TestLogin:
             )
             await api.refresh_login()
             assert api.login_valid_until is not None
+            request = (mock.requests or {})[
+                ("PUT", yarl.URL("https://api.hik-connect.com/v3/apigateway/login"))
+            ][0]
+        assert request.kwargs["data"] == {
+            "refreshSessionId": "dummy_refresh_id",
+            "featureCode": FEATURE_CODE,
+            "pushRegisterJson": '[{"channel":99}]',
+            "pushExtJson": '{"language":"default"}',
+        }
 
 
 @pytest.fixture
@@ -613,7 +661,7 @@ async def test_get_call_status_uses_dedicated_headerless_session(api):
     with aioresponses() as mock:
         mock.get(
             f"https://api.hik-connect.com/v3/devconfig/v1/call/{device_serial}/status"
-            "?clientType=55&featureCode=deadbeef&lang=en-US&sessionId=session-id",
+            "?clientType=55&featureCode=4f41243847da693a4f356c0486114bc6&lang=en-US&sessionId=session-id",
             payload={
                 "meta": {"code": 200},
                 "data": '{"callStatus": 1, "callerInfo": {}}',
@@ -627,7 +675,7 @@ async def test_get_call_status_uses_dedicated_headerless_session(api):
         "sessionId": session_id,
         "clientType": "55",
         "lang": "en-US",
-        "featureCode": "deadbeef",
+        "featureCode": FEATURE_CODE,
     }
     assert "sessionId" not in captured["headers"]
     assert api.client.headers["sessionId"] == session_id
@@ -641,7 +689,7 @@ async def test_get_call_status_empty_data_means_idle(api):
     with aioresponses() as mock:
         mock.get(
             f"https://api.hik-connect.com/v3/devconfig/v1/call/{device_serial}/status"
-            "?clientType=55&featureCode=deadbeef&lang=en-US&sessionId=session-id",
+            "?clientType=55&featureCode=4f41243847da693a4f356c0486114bc6&lang=en-US&sessionId=session-id",
             payload={
                 "data": "",
                 "meta": {"code": 200, "message": "操作成功", "moreInfo": None},
@@ -1405,10 +1453,7 @@ class TestSnapshot:
 async def test_answer_call_sends_username_as_handler(api, valid_login_response):
     """The app identifies who answers by the account username, not the login (e-mail)."""
     with aioresponses() as mock:
-        mock.post(
-            "https://api.hik-connect.com/v3/users/login/v2",
-            payload=valid_login_response,
-        )
+        mock_login_v6(mock, valid_login_response)
         await api.login("foobar@example.com", "password")
         url = f"{api.BASE_URL}/v3/devconfig/v1/call/D12345678/operation?cmdId=2&handler=foobar"
         mock.put(
@@ -1594,10 +1639,7 @@ class TestIntercom:
 async def test_push_credentials(api, valid_login_response):
     base = "https://apiieu.hik-connect.com"
     with aioresponses() as mock:
-        mock.post(
-            "https://api.hik-connect.com/v3/users/login/v2",
-            payload=valid_login_response,
-        )
+        mock_login_v6(mock, valid_login_response)
         mock.put(f"{base}/v3/push/token", payload={"meta": {"code": 200}})
         mock.get(
             f"{base}/v3/configurations/system/info",
@@ -1609,19 +1651,41 @@ async def test_push_credentials(api, valid_login_response):
         await api.login("username", "password")
         credentials = await api.push(lambda m: None).credentials()
         request = (mock.requests or {})[("PUT", yarl.URL(f"{base}/v3/push/token"))][0]
-    assert request.kwargs["data"] == {"pushRegisterJson": '[{"channel": 99}]'}
+    assert request.kwargs["data"] == {"pushRegisterJson": '[{"channel":99}]'}
     session_id = valid_login_response["loginSession"]["sessionId"]
     assert credentials == (
         "lbs.x",
         8666,
-        "MOBILE:HikConnect2022:foobar:deadbeef",
+        f"MOBILE:HikConnect2022:foobar:{FEATURE_CODE}",
         session_id,
     )
 
 
-async def test_push_registration_failure(api):
-    api.client.set_session_id("s")
+async def test_push_credentials_refresh_after_login_v2(
+    api, valid_login_response, refresh_login_response
+):
+    """Login v2 does not register the push, the session refresh does like in the app."""
+    base = "https://apiieu.hik-connect.com"
     with aioresponses() as mock:
-        mock.put(f"{api.BASE_URL}/v3/push/token", payload={"meta": {"code": 1001}})
-        with pytest.raises(PushError):
-            await api.register_push()
+        mock.get("https://api.hik-connect.com/v3/users/publickey", status=404)
+        mock.post(
+            "https://api.hik-connect.com/v3/users/login/v2",
+            payload=valid_login_response,
+        )
+        mock.put(f"{base}/v3/apigateway/login", payload=refresh_login_response)
+        system_info = {
+            "meta": {"code": 200},
+            "systemConfigInfo": {"pushDasDomain": "lbs.x", "pushDasPort": 8666},
+        }
+        for _ in range(2):
+            mock.put(f"{base}/v3/push/token", payload={"meta": {"code": 404}})
+            mock.get(f"{base}/v3/configurations/system/info", payload=system_info)
+        await api.login("username", "password")
+        push = api.push(lambda m: None)
+        await push.credentials()
+        await push.credentials()
+        refreshes = (mock.requests or {})[
+            ("PUT", yarl.URL(f"{base}/v3/apigateway/login"))
+        ]
+    assert len(refreshes) == 1
+    assert refreshes[0].kwargs["data"]["pushRegisterJson"] == '[{"channel":99}]'
