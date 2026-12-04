@@ -94,6 +94,10 @@ class HikConnect:
         1: "idle",
         2: "ringing",
         3: "call in progress",
+        # the "status" of the caller info (ISAPI or "verFlag" 1)
+        "idle": "idle",
+        "ring": "ringing",
+        "onCall": "call in progress",
     }
     CALL_INFO_MAPPING = {
         "buildingNo": "building_number",
@@ -352,6 +356,7 @@ class HikConnect:
             "is_encrypted": cls._parse_is_encrypted(status),
             "talk": cls._parse_support(device, "2"),
             "relays": cls._parse_support(device, "501"),
+            "isapi": cls._parse_support(device, "145") == 1,
             "is_intercom": device.get("deviceSubCategory") == "VIS",
         }
 
@@ -382,6 +387,7 @@ class HikConnect:
         # "2" = support_talk: 0 = none, 1 = full duplex, 3 = push to talk
         # (StreamConst.TALK_FULL_DUPLEX / TALK_HALF_DUPLEX of the app)
         # "501" = support_relaycontrol_num: number of relays
+        # "145" = support_isapi: 1 if the app talks ISAPI for call status and unlock
         try:
             return int(json.loads(device["supportExt"]).get(capability, 0))
         except (KeyError, TypeError, ValueError):
@@ -721,7 +727,11 @@ class HikConnect:
     # ------------------------------------------------------------------
 
     async def unlock(
-        self, device_serial: str, channel_number: int, lock_index: int = 0
+        self,
+        device_serial: str,
+        channel_number: int,
+        lock_index: int = 0,
+        isapi: bool = False,
     ):
         """
         Send unlock request.
@@ -730,6 +740,7 @@ class HikConnect:
         Pay special attention to `locks` item in `get_devices()` response. Not only it tells you which cameras
         has "unlock capability". Also if there is more than one lock connected to a door station,
         you can specify `lock_index` parameter to control which lock to open. The `lock_index` starts with zero!
+        Set `isapi` to the `isapi` item of `get_devices()` response, the app unlocks such devices by ISAPI.
 
         Raises:
             UnlockError: if the device rejected the unlock command. This has been observed to happen
@@ -737,6 +748,30 @@ class HikConnect:
                 the physical device has a concurrent connectivity problem. Callers should not assume
                 the door was actually unlocked unless this call returns without raising.
         """
+        if isapi:
+            door = lock_index + 1
+            try:
+                await self._isapi(
+                    device_serial,
+                    f"PUT /ISAPI/AccessControl/RemoteControl/door/{door}",
+                    " <RemoteControlDoor>"
+                    f"<channelNo>{channel_number}</channelNo>"
+                    "<cmd>open</cmd>"
+                    "<controlType>monitor</controlType>"
+                    "</RemoteControlDoor>",
+                    api_key="100044",
+                    channel=channel_number,
+                )
+            except IsapiError as exc:
+                raise UnlockError(str(exc)) from exc
+            log.info(
+                "Unlocked device '%s' channel '%d' door '%d' by ISAPI",
+                device_serial,
+                channel_number,
+                door,
+            )
+            return
+
         async with self.client.put(
             f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/{channel_number}/remote/unlock?srcId=1&lockId={lock_index}&userType=0"
         ) as res:
@@ -881,7 +916,12 @@ class HikConnect:
         log.info("Set scene '%d' of device '%s'", scene_id, device_serial)
 
     async def _isapi(
-        self, device_serial: str, request: str, body: str = "", api_key: str = ""
+        self,
+        device_serial: str,
+        request: str,
+        body: str = "",
+        api_key: str = "",
+        channel: int | None = None,
     ) -> dict[str, Any]:
         """
         Send an ISAPI request to a device through the cloud.
@@ -893,6 +933,8 @@ class HikConnect:
         if api_key:
             url = f"{self.BASE_URL}/v3/userdevices/v1/isapi"
             form = {"deviceSerial": device_serial, "apiKey": api_key, "apiData": data}
+            if channel is not None:
+                form["channelNo"] = str(channel)
         else:
             url = f"{self.BASE_URL}/api/device/isapi"
             form = {
@@ -1196,7 +1238,28 @@ class HikConnect:
         )
         return vtm, public_key
 
-    async def get_call_status(self, device_serial: str):
+    async def get_call_status(
+        self, device_serial: str, isapi: bool = False, channel_number: int = 1
+    ):
+        """
+        Get call status of an intercom.
+
+        Set `isapi` to the `isapi` item of `get_devices()` response, the app asks such devices
+        by ISAPI on the `channel_number` of the camera, see `get_cameras()`.
+        """
+        if isapi:
+            isapi_res = await self._isapi(
+                device_serial,
+                "GET /ISAPI/VideoIntercom/callerInfo?format=json",
+                api_key="100112",
+                channel=channel_number,
+            )
+            caller_info = isapi_res.get("CallerInfo")
+            if not isinstance(caller_info, dict):
+                raise IsapiError(f"Unexpected caller info: {isapi_res!r}")
+            log.info("Got call status for device '%s' by ISAPI", device_serial)
+            return self._parse_call_status(caller_info.get("status"), caller_info)
+
         session_id = self.client.headers.get("sessionId")
         if session_id is None:
             raise DeviceOffline()
@@ -1230,16 +1293,23 @@ class HikConnect:
             return {"status": self.CALL_STATUS_MAPPING[1], "info": {}}
 
         data = json.loads(res_json["data"])
+        caller_info = data.get("callerInfo") or {}
+        # the app takes the status from the caller info if "verFlag" is 1
+        if data.get("verFlag") == 1:
+            return self._parse_call_status(caller_info.get("status"), caller_info)
+        return self._parse_call_status(data.get("callStatus"), caller_info)
+
+    def _parse_call_status(self, raw_status, caller_info):
         try:
-            status = self.CALL_STATUS_MAPPING[data["callStatus"]]
+            status = self.CALL_STATUS_MAPPING[raw_status]
         except KeyError:
-            log.warning("Unknown call status: %s", data.get("callStatus"))
+            log.warning("Unknown call status: %s", raw_status)
             status = "unknown"
 
         info = {}
         for in_key, out_key in self.CALL_INFO_MAPPING.items():
             try:
-                info[out_key] = data["callerInfo"][in_key]
+                info[out_key] = caller_info[in_key]
             except KeyError:
                 # normally we would log warning, but it seems to be pretty common situation:
                 # https://github.com/tomasbedrich/home-assistant-hikconnect/issues/4#issuecomment-1022526060
