@@ -27,6 +27,7 @@ async def api():
 
 
 FEATURE_CODE = "4f41243847da693a4f356c0486114bc6"
+TERMINAL_NAME = "SG9tZSBBc3Npc3RhbnQ="  # base64 "Home Assistant"
 LOGIN_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
@@ -108,13 +109,20 @@ class TestLogin:
         password_md5, timestamp = password.decode().split(",")
         assert password_md5 == "bf41b974714299201b377a9ab78cf293"
         assert timestamp.isdigit()
+        # the fields of the app (j1n.l, UserApi.loginV6), redirect only after code 1100
         assert data == {
             "account": "username",
             "featureCode": FEATURE_CODE,
-            "redirect": "1",
-            "checkSign": "true",
+            "cuName": TERMINAL_NAME,
+            "longitude": "",
+            "latitude": "",
+            "smsToken": "",
+            "redirect": "",
             "pushRegisterJson": '[{"channel":99}]',
             "pushExtJson": '{"language":"default"}',
+            "msgType": "0",
+            "supportSelectRegion": "false",
+            "checkSign": "true",
         }
 
     async def test_successful_login(self, api, valid_login_response):
@@ -239,6 +247,16 @@ class TestLogin:
             await api.login("username", "password")
             assert api.BASE_URL == "https://apiius.hik-connect.com"
             assert api.login_valid_until is not None
+            requests = mock.requests or {}
+        # like the app, redirect is set only for the repeated login at the regional domain
+        (first,) = requests[
+            ("POST", yarl.URL("https://api.hik-connect.com/v3/users/login/v6"))
+        ]
+        (second,) = requests[
+            ("POST", yarl.URL("https://apiius.hik-connect.com/v3/users/login/v6"))
+        ]
+        assert first.kwargs["data"]["redirect"] == ""
+        assert second.kwargs["data"]["redirect"] == "1"
 
     async def test_switch_api_domain_from_successful_login(
         self, api, valid_login_response
@@ -269,6 +287,8 @@ class TestLogin:
         assert request.kwargs["data"] == {
             "refreshSessionId": "dummy_refresh_id",
             "featureCode": FEATURE_CODE,
+            "checkRedirect": "true",
+            "cuName": TERMINAL_NAME,
             "pushRegisterJson": '[{"channel":99}]',
             "pushExtJson": '{"language":"default"}',
         }
