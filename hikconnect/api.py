@@ -48,6 +48,8 @@ class _HikConnectClient(ClientSession):
     FEATURE_CODE = "4f41243847da693a4f356c0486114bc6"
     # BuildConfig.PUSH_TYPE of the app, also the push app type
     APP_ID = "HikConnect2022"
+    # cuName of the login and refresh, the app sends the base64 phone model (opm.h)
+    TERMINAL_NAME = b64encode(b"Home Assistant").decode()
 
     def __init__(self):
         # the headers of the app 7.0.220.1028 (rng.a), the user ID is added after login
@@ -120,10 +122,15 @@ class HikConnect:
         self.client = _HikConnectClient()
         self._call_status_client = ClientSession(raise_for_status=True)
 
-    async def login(self, username: str, password: str):
-        """Login to HikConnect and save state for use by other methods."""
+    async def login(self, username: str, password: str, redirect: str = ""):
+        """
+        Login to HikConnect and save state for use by other methods.
+
+        Like the app, the login is repeated with `redirect="1"` at the regional API domain
+        after code 1100.
+        """
         res_json = await self._post_login(
-            username, hashlib.md5(password.encode("utf-8")).hexdigest()
+            username, hashlib.md5(password.encode("utf-8")).hexdigest(), redirect
         )
 
         if res_json["meta"]["code"] in (1013, 1014, 1226):
@@ -149,7 +156,7 @@ class HikConnect:
             new_api_domain = res_json["loginArea"]["apiDomain"]
             self.BASE_URL = f"https://{new_api_domain}"
             log.debug("Switching API domain to '%s' (code 1100)", self.BASE_URL)
-            return await self.login(username, password)
+            return await self.login(username, password, redirect="1")
 
         if "loginSession" not in res_json:
             raise LoginError(
@@ -191,10 +198,12 @@ class HikConnect:
 
         log.info("Login successful")
 
-    async def _post_login(self, username: str, password_md5: str) -> dict:
+    async def _post_login(
+        self, username: str, password_md5: str, redirect: str
+    ) -> dict:
         """Login v6 like the app, or login v2 if it fails for an unknown reason."""
         try:
-            res_json = await self._login_v6(username, password_md5)
+            res_json = await self._login_v6(username, password_md5, redirect)
         except (ClientResponseError, KeyError, ValueError) as e:
             log.warning(
                 "Login v6 failed with %s: %s, trying login v2", type(e).__name__, e
@@ -221,7 +230,7 @@ class HikConnect:
         log.debug("Got login response '%s'", redact(res_json))
         return res_json
 
-    async def _login_v6(self, username: str, password_md5: str) -> dict:
+    async def _login_v6(self, username: str, password_md5: str, redirect: str) -> dict:
         """Login like the app, the password is encrypted by the public key of the server (j1n)."""
         async with self.client.get(f"{self.BASE_URL}/v3/users/publickey") as res:
             res_json = await res.json()
@@ -235,9 +244,15 @@ class HikConnect:
             "account": username,
             "password": b64encode(password).decode(),
             "featureCode": _HikConnectClient.FEATURE_CODE,
-            "redirect": "1",
-            "checkSign": "true",
+            "cuName": _HikConnectClient.TERMINAL_NAME,
+            "longitude": "",
+            "latitude": "",
+            "smsToken": "",
+            "redirect": redirect,
             **PUSH_REGISTRATION,
+            "msgType": "0",
+            "supportSelectRegion": "false",
+            "checkSign": "true",
         }
         async with self.client.post(
             f"{self.BASE_URL}/v3/users/login/v6", data=data
@@ -249,6 +264,8 @@ class HikConnect:
         data = {
             "refreshSessionId": self._refresh_session_id,
             "featureCode": _HikConnectClient.FEATURE_CODE,
+            "checkRedirect": "true",
+            "cuName": _HikConnectClient.TERMINAL_NAME,
             **PUSH_REGISTRATION,
         }
         with self.client.without_session_id() as client:
