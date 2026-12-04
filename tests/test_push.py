@@ -7,7 +7,7 @@ import pytest
 
 from hikconnect import push
 
-SERIAL = "MOBILE:HikConnect:user:deadbeef"
+SERIAL = "MOBILE:HikConnect2022:user:deadbeef"
 SESSION_ID = "session"
 DEVICE_ID = bytes(range(32))
 SESSION_KEY = bytes(range(16, 32))
