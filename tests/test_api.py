@@ -3,12 +3,13 @@ import json
 from typing import Any
 
 import pytest
+import yarl
 from aioresponses import aioresponses
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from hikconnect.api import DeviceOffline, HikConnect, LoginError, UnlockError
-from hikconnect.exceptions import IsapiError, SnapshotError
+from hikconnect.exceptions import IsapiError, PushError, SnapshotError
 
 pytestmark = pytest.mark.asyncio
 
@@ -1571,3 +1572,39 @@ class TestIntercom:
             assert _sent_form(mock)["transmissionData"] == (
                 f"PUT /ISAPI/VideoIntercom/scene/nowMode?format=json\r\n{data}"
             )
+
+
+async def test_push_credentials(api, valid_login_response):
+    base = "https://apiieu.hik-connect.com"
+    with aioresponses() as mock:
+        mock.post(
+            "https://api.hik-connect.com/v3/users/login/v2",
+            payload=valid_login_response,
+        )
+        mock.put(f"{base}/v3/push/token", payload={"meta": {"code": 200}})
+        mock.get(
+            f"{base}/v3/configurations/system/info",
+            payload={
+                "meta": {"code": 200},
+                "systemConfigInfo": {"pushDasDomain": "lbs.x", "pushDasPort": 8666},
+            },
+        )
+        await api.login("username", "password")
+        credentials = await api.push(lambda m: None).credentials()
+        request = (mock.requests or {})[("PUT", yarl.URL(f"{base}/v3/push/token"))][0]
+    assert request.kwargs["data"] == {"pushRegisterJson": '[{"channel": 99}]'}
+    session_id = valid_login_response["loginSession"]["sessionId"]
+    assert credentials == (
+        "lbs.x",
+        8666,
+        "MOBILE:HikConnect:foobar:deadbeef",
+        session_id,
+    )
+
+
+async def test_push_registration_failure(api):
+    api.client.set_session_id("s")
+    with aioresponses() as mock:
+        mock.put(f"{api.BASE_URL}/v3/push/token", payload={"meta": {"code": 1001}})
+        with pytest.raises(PushError):
+            await api.register_push()

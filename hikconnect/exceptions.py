@@ -24,3 +24,7 @@ class SnapshotError(HikConnectError):
 
 class StreamError(HikConnectError):
     pass
+
+
+class PushError(HikConnectError):
+    pass

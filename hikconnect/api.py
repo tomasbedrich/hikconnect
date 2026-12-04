@@ -10,7 +10,7 @@ import uuid
 from base64 import b64decode, urlsafe_b64decode
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from functools import partial
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 from xml.etree import ElementTree
 
 from aiohttp import ClientSession, ClientTimeout
@@ -22,10 +22,12 @@ from hikconnect.exceptions import (
     DeviceOffline,
     IsapiError,
     LoginError,
+    PushError,
     SnapshotError,
     StreamError,
     UnlockError,
 )
+from hikconnect.push import Push
 from hikconnect.stream import Frame
 from hikconnect.talk import Talk, open_talk
 
@@ -90,6 +92,7 @@ class HikConnect:
     def __init__(self):
         self._refresh_session_id = None
         self._username = None
+        self._user_id = None
         self.login_valid_until = None
         self.client = _HikConnectClient()
         self._call_status_client = ClientSession(raise_for_status=True)
@@ -159,6 +162,7 @@ class HikConnect:
         self._handle_login_response(session_id, refresh_session_id)
         # the app sends it as the handler of call operations, the login can be an e-mail
         self._username = (res_json.get("loginUser") or {}).get("username") or username
+        self._user_id = (res_json.get("loginUser") or {}).get("userId")
 
         log.info("Login successful as username '%s'", username)
 
@@ -1188,6 +1192,54 @@ class HikConnect:
             res_json = await res.json()
         log.debug("Got hangup_call response '%s'", res_json)
         log.info("Hangup call to device '%s'", device_serial)
+
+    def push(
+        self,
+        on_message: Callable[[dict], None],
+        state: dict | None = None,
+        on_state: Callable[[dict], None] | None = None,
+    ) -> Push:
+        """
+        Receive push messages of the account, run `Push.run()` to connect.
+
+        Keep `state` from `on_state` between restarts, otherwise the cloud creates a new push
+        client each time, see `Push`. Messages can be parsed by `push.parse_message()`.
+        """
+
+        async def credentials():
+            await self.register_push()
+            host, port = await self.get_push_server()
+            # ezdevsdk_mobile_init, the app sends its hardware code also as the featureCode
+            subserial = (
+                f"MOBILE:HikConnect:{self._user_id}:{_HikConnectClient.FEATURE_CODE}"
+            )
+            return host, port, subserial, self.client.headers["sessionId"]
+
+        return Push(credentials, on_message, state, on_state)
+
+    async def register_push(self):
+        """Ask the cloud to send push messages over the LongLink (channel 99) to this client."""
+        async with self.client.put(
+            f"{self.BASE_URL}/v3/push/token",
+            data={"pushRegisterJson": json.dumps([{"channel": 99}])},
+        ) as res:
+            res_json = await res.json()
+        log.debug("Got push registration response '%s'", res_json)
+        if res_json.get("meta", {}).get("code") != 200:
+            raise PushError(f"Push registration failed: {res_json.get('meta')}")
+
+    async def get_push_server(self) -> tuple[str, int]:
+        """Return host and port of the push LBS server."""
+        async with self.client.get(
+            f"{self.BASE_URL}/v3/configurations/system/info"
+        ) as res:
+            res_json = await res.json()
+        log.debug("Got system info response '%s'", res_json)
+        try:
+            info = res_json["systemConfigInfo"]
+            return info["pushDasDomain"], int(info["pushDasPort"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise PushError("Unable to parse the push server from system info") from e
 
     @staticmethod
     def _decode_jwt_expiration(jwt):
