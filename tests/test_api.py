@@ -1446,6 +1446,92 @@ class TestIntercom:
         assert devices[0]["relays"] == relays
         assert devices[0]["is_intercom"] is True
 
+    @pytest.mark.parametrize(
+        "support_ext, isapi",
+        [('{"145":"1"}', True), ('{"145":"0"}', False), (None, False)],
+    )
+    async def test_isapi_support(self, api, get_devices_response, support_ext, isapi):
+        get_devices_response["deviceInfos"][0]["supportExt"] = support_ext
+        with aioresponses() as mock:
+            mock.get(URL, payload=get_devices_response)
+            devices = [device async for device in api.get_devices()]
+        assert devices[0]["isapi"] is isapi
+
+    @pytest.mark.parametrize(
+        "status, expected",
+        [
+            ("idle", "idle"),
+            ("ring", "ringing"),
+            ("onCall", "call in progress"),
+            ("", "unknown"),
+        ],
+    )
+    async def test_get_call_status_isapi(self, api, status, expected):
+        data = {"CallerInfo": {"status": status, "lockNum": 2, "callId": "x"}}
+        with aioresponses() as mock:
+            mock.post(
+                ISAPI_V3_URL, payload={"meta": {"code": 200}, "data": json.dumps(data)}
+            )
+            res = await api.get_call_status(DEVICE_SERIAL, isapi=True, channel_number=1)
+            form = _sent_form(mock)
+        assert res == {"status": expected, "info": {"lock_number": 2}}
+        assert form == {
+            "deviceSerial": DEVICE_SERIAL,
+            "channelNo": "1",
+            "apiKey": "100112",
+            "apiData": "GET /ISAPI/VideoIntercom/callerInfo?format=json\r\n",
+        }
+
+    @pytest.mark.parametrize(
+        "payload", [{"meta": {"code": 2009}}, {"meta": {"code": 200}, "data": "{}"}]
+    )
+    async def test_get_call_status_isapi_failure(self, api, payload):
+        with aioresponses() as mock:
+            mock.post(ISAPI_V3_URL, payload=payload)
+            with pytest.raises(IsapiError):
+                await api.get_call_status(DEVICE_SERIAL, isapi=True)
+
+    async def test_get_call_status_ver_flag(self, api):
+        api.client.set_session_id("session-id")
+        data = {"verFlag": 1, "callStatus": 1, "callerInfo": {"status": "ring"}}
+        with aioresponses() as mock:
+            mock.get(
+                f"{BASE_URL}/v3/devconfig/v1/call/{DEVICE_SERIAL}/status"
+                "?clientType=55&featureCode=deadbeef&lang=en-US&sessionId=session-id",
+                payload={"meta": {"code": 200}, "data": json.dumps(data)},
+            )
+            res = await api.get_call_status(DEVICE_SERIAL)
+        assert res == {"status": "ringing", "info": {}}
+
+    async def test_unlock_isapi(self, api):
+        with aioresponses() as mock:
+            mock.post(
+                ISAPI_V3_URL, payload={"meta": {"code": 200}, "data": ISAPI_OK_XML}
+            )
+            await api.unlock(DEVICE_SERIAL, 1, lock_index=1, isapi=True)
+            form = _sent_form(mock)
+        assert form == {
+            "deviceSerial": DEVICE_SERIAL,
+            "channelNo": "1",
+            "apiKey": "100044",
+            "apiData": "PUT /ISAPI/AccessControl/RemoteControl/door/2\r\n"
+            " <RemoteControlDoor><channelNo>1</channelNo><cmd>open</cmd>"
+            "<controlType>monitor</controlType></RemoteControlDoor>",
+        }
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"meta": {"code": 2009}},
+            {"meta": {"code": 200}, "data": '{"statusCode": 4}'},
+        ],
+    )
+    async def test_unlock_isapi_failure(self, api, payload):
+        with aioresponses() as mock:
+            mock.post(ISAPI_V3_URL, payload=payload)
+            with pytest.raises(UnlockError):
+                await api.unlock(DEVICE_SERIAL, 1, isapi=True)
+
     async def test_get_relays(self, api):
         outputs = [
             {"id": 7, "name": "Gate", "status": "off", "duration": 5},
