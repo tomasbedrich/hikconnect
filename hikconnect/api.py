@@ -29,7 +29,7 @@ from hikconnect.exceptions import (
     StreamError,
     UnlockError,
 )
-from hikconnect.push import Push
+from hikconnect.push import Push, redact
 from hikconnect.stream import Frame
 from hikconnect.talk import Talk, open_talk
 
@@ -189,16 +189,18 @@ class HikConnect:
         if self._user_id:
             self.client.headers["userId"] = self._user_id
 
-        log.info("Login successful as username '%s'", username)
+        log.info("Login successful")
 
     async def _post_login(self, username: str, password_md5: str) -> dict:
         """Login v6 like the app, or login v2 if it fails for an unknown reason."""
         try:
             res_json = await self._login_v6(username, password_md5)
         except (ClientResponseError, KeyError, ValueError) as e:
-            log.warning("Login v6 failed with %r, trying login v2", e)
+            log.warning(
+                "Login v6 failed with %s: %s, trying login v2", type(e).__name__, e
+            )
         else:
-            log.debug("Got login v6 response '%s'", res_json)
+            log.debug("Got login v6 response '%s'", redact(res_json))
             code = res_json["meta"]["code"]
             if "loginSession" in res_json or code in self.LOGIN_ERRORS:
                 self._push_registered = True
@@ -216,7 +218,7 @@ class HikConnect:
             f"{self.BASE_URL}/v3/users/login/v2", data=data
         ) as res:
             res_json = await res.json()
-        log.debug("Got login response '%s'", res_json)
+        log.debug("Got login response '%s'", redact(res_json))
         return res_json
 
     async def _login_v6(self, username: str, password_md5: str) -> dict:
@@ -254,7 +256,7 @@ class HikConnect:
                 f"{self.BASE_URL}/v3/apigateway/login", data=data
             ) as res:
                 res_json = await res.json()
-        log.debug("Got refresh login response '%s'", res_json)
+        log.debug("Got refresh login response '%s'", redact(res_json))
 
         try:
             session_id = res_json["sessionInfo"]["sessionId"]
@@ -273,11 +275,8 @@ class HikConnect:
     def _handle_login_response(self, session_id, refresh_session_id):
         self.client.set_session_id(session_id)
         self.login_valid_until = self._decode_jwt_expiration(session_id)
-        log.debug(
-            "Parsed session_id '%s', valid until %s", session_id, self.login_valid_until
-        )
+        log.debug("Session valid until %s", self.login_valid_until)
         self._refresh_session_id = refresh_session_id
-        log.debug("Parsed refresh_session_id '%s'", self._refresh_session_id)
 
     def is_refresh_login_needed(self):
         if not self.login_valid_until:
@@ -294,7 +293,7 @@ class HikConnect:
                 f"{self.BASE_URL}/v3/userdevices/v1/devices/pagelist?groupId=-1&limit={limit}&offset={offset}&filter=TIME_PLAN,CONNECTION,SWITCH,STATUS,STATUS_EXT,WIFI,NODISTURB,P2P,KMS,HIDDNS"
             ) as res:
                 res_json = await res.json()
-            log.debug("Got device list response '%s'", res_json)
+            log.debug("Got device list response '%s'", redact(res_json))
             log.info("Received device list")
             for device in res_json["deviceInfos"]:
                 yield self._parse_device(device, res_json)
@@ -387,7 +386,7 @@ class HikConnect:
             f"{self.BASE_URL}/v3/userdevices/v1/cameras/info?deviceSerial={device_serial}"
         ) as res:
             res_json = await res.json()
-        log.debug("Got camera list response '%s'", res_json)
+        log.debug("Got camera list response '%s'", redact(res_json))
         log.info("Received camera info for device '%s'", device_serial)
         for camera in res_json["cameraInfos"]:
             yield {
@@ -415,7 +414,7 @@ class HikConnect:
             f"{self.BASE_URL}/v3/devices/group/{device_serial}/list"
         ) as res:
             res_json = await res.json()
-        log.debug("Got area list response '%s'", res_json)
+        log.debug("Got area list response '%s'", redact(res_json))
         log.info("Received area list for device '%s'", device_serial)
         for area in res_json["list"]:
             yield {
@@ -440,7 +439,7 @@ class HikConnect:
             f"{self.BASE_URL}/v3/devices/group/{device_serial}/{group_id}"
         ) as res:
             res_json = await res.json()
-        log.debug("Got area detail response '%s'", res_json)
+        log.debug("Got area detail response '%s'", redact(res_json))
         log.info(
             "Received area detail for device '%s' group '%d'", device_serial, group_id
         )
@@ -475,7 +474,7 @@ class HikConnect:
             f"{self.BASE_URL}/v3/devices/group/{device_serial}", json=payload
         ) as res:
             res_json = await res.json()
-        log.debug("Got create area response '%s'", res_json)
+        log.debug("Got create area response '%s'", redact(res_json))
         log.info("Created area '%s' on device '%s'", group_name, device_serial)
         if "groupInfo" not in res_json:
             raise ValueError(f"API error creating area: {res_json}")
@@ -632,7 +631,7 @@ class HikConnect:
             f"{self.BASE_URL}/v3/devices/group/{device_serial}/{group_id}"
         ) as res:
             res_json = await res.json()
-        log.debug("Got delete area response '%s'", res_json)
+        log.debug("Got delete area response '%s'", redact(res_json))
 
         meta = res_json.get("meta", {})
         if meta.get("code") != 200:
@@ -657,7 +656,7 @@ class HikConnect:
             json=payload,
         ) as res:
             res_json = await res.json()
-        log.debug("Got set defence mode response '%s'", res_json)
+        log.debug("Got set defence mode response '%s'", redact(res_json))
 
         meta = res_json.get("meta", {})
         if meta.get("code") == 70002:
@@ -725,7 +724,7 @@ class HikConnect:
             f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/{channel_number}/remote/unlock?srcId=1&lockId={lock_index}&userType=0"
         ) as res:
             res_json = await res.json()
-        log.debug("Got unlock response '%s'", res_json)
+        log.debug("Got unlock response '%s'", redact(res_json))
 
         meta = res_json.get("meta") or {}
         if meta.get("code") != 200 or "data" not in res_json:
@@ -959,7 +958,7 @@ class HikConnect:
             },
         ) as res:
             res_json = await res.json()
-        log.debug("Got capture response '%s'", res_json)
+        log.debug("Got capture response '%s'", redact(res_json))
 
         meta = res_json.get("meta") or {}
         pic_url = (res_json.get("captureInfo") or {}).get("picUrl")
@@ -1048,7 +1047,7 @@ class HikConnect:
             f"{self.BASE_URL}/v3/userdevices/v1/cameras/info?deviceSerial={device_serial}"
         ) as res:
             res_json = await res.json()
-        log.debug("Got camera list response '%s'", res_json)
+        log.debug("Got camera list response '%s'", redact(res_json))
         biz = next(
             (
                 camera.get("streamBizUrl")
@@ -1132,7 +1131,7 @@ class HikConnect:
                 f"{self.BASE_URL}/v3/userdevices/v1/devices/pagelist?groupId=-1&limit={limit}&offset={offset}&filter=TTS"
             ) as res:
                 res_json = await res.json(content_type=None)
-            log.debug("Got talk server list response '%s'", res_json)
+            log.debug("Got talk server list response '%s'", redact(res_json))
             tts = (res_json.get("TTS") or res_json.get("ttsInfos") or {}).get(
                 device_serial
             )
@@ -1154,7 +1153,7 @@ class HikConnect:
                 f"{self.BASE_URL}/v3/userdevices/v1/devices/pagelist?groupId=-1&limit={limit}&offset={offset}&filter=VTM,TTS"
             ) as res:
                 res_json = await res.json()
-            log.debug("Got stream server list response '%s'", res_json)
+            log.debug("Got stream server list response '%s'", redact(res_json))
             vtm = (res_json.get("VTM") or {}).get(device_serial)
             tts = res_json.get("TTS") or res_json.get("ttsInfos") or {}
             public_key = (tts.get(device_serial) or {}).get("publicKey") or {}
@@ -1167,7 +1166,7 @@ class HikConnect:
                 f"{self.BASE_URL}/v3/streaming/vtm/{device_serial}/{channel}"
             ) as res:
                 res_json = await res.json()
-            log.debug("Got stream server response '%s'", res_json)
+            log.debug("Got stream server response '%s'", redact(res_json))
             vtm = res_json.get("streamServerConfig")
         if not vtm or not vtm.get("domain") or not vtm.get("port"):
             raise StreamError(
@@ -1199,7 +1198,7 @@ class HikConnect:
         ) as res:
             res_json = await res.json()
 
-        log.debug("Got call status response '%s'", res_json)
+        log.debug("Got call status response '%s'", redact(res_json))
         log.info("Got call status for device '%s'", device_serial)
 
         meta = res_json.get("meta") or {}
@@ -1245,7 +1244,7 @@ class HikConnect:
             params={"cmdId": 2, "handler": self._username or ""},
         ) as res:
             res_json = await res.json()
-        log.debug("Got answer_call response '%s'", res_json)
+        log.debug("Got answer_call response '%s'", redact(res_json))
         log.info("Answer call to device '%s'", device_serial)
 
     async def cancel_call(self, device_serial: str):
@@ -1259,7 +1258,7 @@ class HikConnect:
             params={"cmdId": 3, "handler": self._username or ""},
         ) as res:
             res_json = await res.json()
-        log.debug("Got cancel_call response '%s'", res_json)
+        log.debug("Got cancel_call response '%s'", redact(res_json))
         log.info("Cancel call to device '%s'", device_serial)
 
     async def hangup_call(self, device_serial: str):
@@ -1273,7 +1272,7 @@ class HikConnect:
             params={"cmdId": 5, "handler": self._username or ""},
         ) as res:
             res_json = await res.json()
-        log.debug("Got hangup_call response '%s'", res_json)
+        log.debug("Got hangup_call response '%s'", redact(res_json))
         log.info("Hangup call to device '%s'", device_serial)
 
     def push(
@@ -1312,7 +1311,7 @@ class HikConnect:
             data={"pushRegisterJson": PUSH_REGISTRATION["pushRegisterJson"]},
         ) as res:
             res_json = await res.json()
-        log.debug("Got push registration response '%s'", res_json)
+        log.debug("Got push registration response '%s'", redact(res_json))
         if res_json.get("meta", {}).get("code") != 200:
             log.warning("Push registration update failed: %s", res_json.get("meta"))
 
@@ -1322,7 +1321,7 @@ class HikConnect:
             f"{self.BASE_URL}/v3/configurations/system/info"
         ) as res:
             res_json = await res.json()
-        log.debug("Got system info response '%s'", res_json)
+        log.debug("Got system info response '%s'", redact(res_json))
         try:
             info = res_json["systemConfigInfo"]
             return info["pushDasDomain"], int(info["pushDasPort"])

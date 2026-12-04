@@ -1,6 +1,8 @@
 # pylint: disable=protected-access
 import asyncio
 import json
+import logging
+import socket
 import struct
 
 import pytest
@@ -24,8 +26,35 @@ def test_native_vectors():
 
 
 def test_redact():
-    message = {"ext": "1,https://x.com/a?token=s,2", "pics": ["http://y/b"], "n": 1}
-    assert push.redact(message) == {"ext": "1,<url>,2", "pics": ["<url>"], "n": 1}
+    message = {
+        "ext": "1,https://x.com/a?token=s,2",
+        "pics": ["http://y/b"],
+        "n": 1,
+        "loginSession": {"sessionId": "s", "rfSessionId": "r"},
+        "loginUser": {"userId": "u", "email": "e@x.com", "phone": None, "username": ""},
+    }
+    assert push.redact(message) == {
+        "ext": "1,<url>,2",
+        "pics": ["<url>"],
+        "n": 1,
+        "loginSession": {"sessionId": "***", "rfSessionId": "***"},
+        "loginUser": {"userId": "***", "email": "***", "phone": None, "username": ""},
+    }
+
+
+async def test_log_hides_user_id(caplog):
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+
+    async def credentials():
+        return "127.0.0.1", port, "MOBILE:HikConnect2022:secret-user:code", SESSION_ID
+
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(OSError):
+        await push.Push(credentials, lambda m: None)._connect_once()
+    assert "MOBILE:HikConnect2022:***:code" in caplog.text
+    assert "secret-user" not in caplog.text
 
 
 def frame(command, payload):

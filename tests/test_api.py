@@ -1,5 +1,7 @@
 # pylint: disable=too-many-lines
 import json
+import logging
+import re
 from base64 import b64decode, b64encode
 from typing import Any
 
@@ -127,6 +129,40 @@ class TestLogin:
                 api.is_refresh_login_needed()
             ), "Should be True because of old timestamp"
         assert api.client.headers["userId"] == "foobar"
+
+    async def test_login_logs_no_secrets(
+        self, api, valid_login_response, refresh_login_response, caplog
+    ):
+        caplog.set_level(logging.DEBUG)
+        with aioresponses() as mock:
+            mock_login_v6(mock, valid_login_response)
+            await api.login("foobar@example.com", "password")
+            mock.put(
+                f"{api.BASE_URL}/v3/apigateway/login", payload=refresh_login_response
+            )
+            await api.refresh_login()
+        assert "Got login v6 response" in caplog.text
+        for secret in (
+            valid_login_response["loginSession"]["sessionId"],
+            valid_login_response["loginSession"]["rfSessionId"],
+            refresh_login_response["sessionInfo"]["refreshSessionId"],
+            "foobar@example.com",
+            "abcdef1234567890",  # userCode
+        ):
+            assert secret not in caplog.text
+
+    async def test_app_headers(self, api, valid_login_response):
+        """The headers of the app 7.0.220.1028 (rng.a, a03), the user ID after login."""
+        with aioresponses() as mock:
+            mock_login_v6(mock, valid_login_response)
+            await api.login("username", "password")
+        headers = api.client.headers
+        assert headers["clientType"] == "55"
+        assert headers["clientVersion"] == "7.0.220.1028"
+        assert headers["appId"] == "HikConnect2022"
+        assert headers["customno"] == "1000002"
+        assert re.fullmatch("[0-9a-f]{32}", headers["featureCode"])
+        assert headers["userId"] == "foobar"
 
     async def test_login_v2_without_public_key(self, api, valid_login_response):
         with aioresponses() as mock:
