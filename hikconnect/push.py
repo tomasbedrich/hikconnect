@@ -260,10 +260,33 @@ class _Lbs:
         return response["DasInfo"]
 
 
+# credentials and personal data in responses of the cloud and in messages
+SECRET_KEYS = {
+    "apiKey",
+    "confusedEmail",
+    "confusedPhone",
+    "email",
+    "externalIp",
+    "netIp",
+    "password",
+    "phone",
+    "refreshSessionId",
+    "rfSessionId",
+    "secretKey",
+    "sessionId",
+    "userCode",
+    "userId",
+    "username",
+    "wanIp",
+}
+
+
 def redact(value: Any) -> Any:
-    """Hide picture links of messages, they can carry access tokens and the logs are public."""
+    """Hide credentials, personal data and links (they can carry tokens), the logs are public."""
     if isinstance(value, dict):
-        return {k: redact(v) for k, v in value.items()}
+        return {
+            k: "***" if k in SECRET_KEYS and v else redact(v) for k, v in value.items()
+        }
     if isinstance(value, list):
         return [redact(v) for v in value]
     if isinstance(value, str):
@@ -349,7 +372,10 @@ class Push:  # pylint: disable=too-many-instance-attributes,too-few-public-metho
         subserial = subserial.encode()
         session_key = hashlib.md5(session_id.encode()).hexdigest().encode()
         log.debug(
-            "Connecting to push LBS %s:%s as '%s'", host, port, subserial.decode()
+            "Connecting to push LBS %s:%s as '%s'",
+            host,
+            port,
+            re.sub(r"^(MOBILE:[^:]*:)[^:]+", r"\1***", subserial.decode()),
         )
         async with asyncio.timeout(CONNECT_TIMEOUT):
             reader, writer = await asyncio.open_connection(host, port)
