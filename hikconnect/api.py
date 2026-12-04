@@ -7,14 +7,16 @@ import logging
 import socket
 import time
 import uuid
-from base64 import b64decode, urlsafe_b64decode
+from base64 import b64decode, b64encode, urlsafe_b64decode
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from functools import partial
 from typing import Any, AsyncIterator, Callable
 from xml.etree import ElementTree
 
-from aiohttp import ClientSession, ClientTimeout
-from cryptography.hazmat.primitives import padding
+from aiohttp import ClientResponseError, ClientSession, ClientTimeout
+from cryptography.hazmat.primitives import padding, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from hikconnect import stream
@@ -33,14 +35,30 @@ from hikconnect.talk import Talk, open_talk
 
 log = logging.getLogger(__name__)
 
+# HcPushManager.buildLoginParam and j1n.d() of the app: the LongLink is registered by the login
+# and by each session refresh
+PUSH_REGISTRATION = {
+    "pushRegisterJson": '[{"channel":99}]',
+    "pushExtJson": '{"language":"default"}',
+}
+
 
 class _HikConnectClient(ClientSession):
-    FEATURE_CODE = "deadbeef"  # any non-empty hex string works
-    APP_ID = "HikConnect2022"  # BuildConfig.PUSH_TYPE of the app, also the push app type
+    # 32 lowercase hex digits like the hardware code of the app (MD5Util.f)
+    FEATURE_CODE = "4f41243847da693a4f356c0486114bc6"
+    # BuildConfig.PUSH_TYPE of the app, also the push app type
+    APP_ID = "HikConnect2022"
 
     def __init__(self):
+        # the headers of the app 7.0.220.1028 (rng.a), the user ID is added after login
         headers = {
             "clientType": "55",
+            "clientVersion": "7.0.220.1028",
+            "osVersion": "14",
+            "netType": "WIFI",
+            "clientNo": "",
+            "appChannel": "googlePlay",
+            "customno": "1000002",
             "lang": "en-US",
             "featureCode": self.FEATURE_CODE,
             "appId": self.APP_ID,
@@ -64,9 +82,11 @@ class _HikConnectClient(ClientSession):
 
 
 class HikConnect:
-    # pylint: disable=too-many-public-methods
+    # pylint: disable=too-many-public-methods,too-many-instance-attributes
 
     BASE_URL = "https://api.hik-connect.com"
+    # handled by login(), login v2 would fail with them as well
+    LOGIN_ERRORS = (1013, 1014, 1015, 1100, 1226, 6002)
 
     CALL_STATUS_MAPPING = {
         1: "idle",
@@ -96,21 +116,15 @@ class HikConnect:
         self._username = None
         self._user_id = None
         self.login_valid_until = None
+        self._push_registered = False
         self.client = _HikConnectClient()
         self._call_status_client = ClientSession(raise_for_status=True)
 
     async def login(self, username: str, password: str):
         """Login to HikConnect and save state for use by other methods."""
-        data = {
-            "account": username,
-            "password": hashlib.md5(password.encode("utf-8")).hexdigest(),
-            # "imageCode": "",  # required when CAPTCHA is presented - plaintext captcha input
-        }
-        async with self.client.post(
-            f"{self.BASE_URL}/v3/users/login/v2", data=data
-        ) as res:
-            res_json = await res.json()
-        log.debug("Got login response '%s'", res_json)
+        res_json = await self._post_login(
+            username, hashlib.md5(password.encode("utf-8")).hexdigest()
+        )
 
         if res_json["meta"]["code"] in (1013, 1014, 1226):
             raise LoginError(
@@ -122,6 +136,13 @@ class HikConnect:
                 "CAPTCHA hit, please login using Hik-Connect app and then retry."
             )
             # GET v3/captcha?account=tomasbedrich&featureCode=deadbeef => receives PNG with CATPCHA, the code must be send with next request inside `imageCode` field
+
+        if res_json["meta"]["code"] == 6002:
+            # YSNETSDK_WEB_HARDWARE_SIGNATURE_ERROR, the app asks for a code to bind the terminal
+            raise LoginError(
+                "Login of a new terminal needs a verification code, please turn off the terminal "
+                "binding in the Hik-Connect app and then retry."
+            )
 
         if res_json["meta"]["code"] == 1100:
             # https://github.com/tomasbedrich/home-assistant-hikconnect/issues/16
@@ -165,14 +186,68 @@ class HikConnect:
         # the app sends it as the handler of call operations, the login can be an e-mail
         self._username = (res_json.get("loginUser") or {}).get("username") or username
         self._user_id = (res_json.get("loginUser") or {}).get("userId")
+        if self._user_id:
+            self.client.headers["userId"] = self._user_id
 
         log.info("Login successful as username '%s'", username)
+
+    async def _post_login(self, username: str, password_md5: str) -> dict:
+        """Login v6 like the app, or login v2 if it fails for an unknown reason."""
+        try:
+            res_json = await self._login_v6(username, password_md5)
+        except (ClientResponseError, KeyError, ValueError) as e:
+            log.warning("Login v6 failed with %r, trying login v2", e)
+        else:
+            log.debug("Got login v6 response '%s'", res_json)
+            code = res_json["meta"]["code"]
+            if "loginSession" in res_json or code in self.LOGIN_ERRORS:
+                self._push_registered = True
+                return res_json
+            log.warning("Login v6 failed with code %s, trying login v2", code)
+
+        # unlike v6, login v2 does not register the push
+        self._push_registered = False
+        data = {
+            "account": username,
+            "password": password_md5,
+            # "imageCode": "",  # required when CAPTCHA is presented - plaintext captcha input
+        }
+        async with self.client.post(
+            f"{self.BASE_URL}/v3/users/login/v2", data=data
+        ) as res:
+            res_json = await res.json()
+        log.debug("Got login response '%s'", res_json)
+        return res_json
+
+    async def _login_v6(self, username: str, password_md5: str) -> dict:
+        """Login like the app, the password is encrypted by the public key of the server (j1n)."""
+        async with self.client.get(f"{self.BASE_URL}/v3/users/publickey") as res:
+            res_json = await res.json()
+        public_key = serialization.load_der_public_key(b64decode(res_json["publicKey"]))
+        if not isinstance(public_key, rsa.RSAPublicKey):
+            raise ValueError("The login public key is not an RSA key")
+        password = public_key.encrypt(
+            f"{password_md5},{int(time.time())}".encode(), PKCS1v15()
+        )
+        data = {
+            "account": username,
+            "password": b64encode(password).decode(),
+            "featureCode": _HikConnectClient.FEATURE_CODE,
+            "redirect": "1",
+            "checkSign": "true",
+            **PUSH_REGISTRATION,
+        }
+        async with self.client.post(
+            f"{self.BASE_URL}/v3/users/login/v6", data=data
+        ) as res:
+            return await res.json()
 
     async def refresh_login(self):
         """Refresh session_id for currently logged in user."""
         data = {
             "refreshSessionId": self._refresh_session_id,
             "featureCode": _HikConnectClient.FEATURE_CODE,
+            **PUSH_REGISTRATION,
         }
         with self.client.without_session_id() as client:
             async with client.put(
@@ -191,6 +266,7 @@ class HikConnect:
             raise LoginError("Unable to parse refresh_session_id from response.") from e
 
         self._handle_login_response(session_id, refresh_session_id)
+        self._push_registered = True
 
         log.info("Login refreshed successfuly")
 
@@ -1209,6 +1285,8 @@ class HikConnect:
         """
 
         async def credentials():
+            if not self._push_registered:
+                await self.refresh_login()
             await self.register_push()
             host, port = await self.get_push_server()
             # ezdevsdk_mobile_init, the app sends its hardware code also as the featureCode
@@ -1219,15 +1297,19 @@ class HikConnect:
         return Push(credentials, on_message, state, on_state)
 
     async def register_push(self):
-        """Ask the cloud to send push messages over the LongLink (channel 99) to this client."""
+        """
+        Update the push registration like the app after a token change (HcPushManager).
+
+        The login and the session refresh register the push already, a failure is only logged.
+        """
         async with self.client.put(
             f"{self.BASE_URL}/v3/push/token",
-            data={"pushRegisterJson": json.dumps([{"channel": 99}])},
+            data={"pushRegisterJson": PUSH_REGISTRATION["pushRegisterJson"]},
         ) as res:
             res_json = await res.json()
         log.debug("Got push registration response '%s'", res_json)
         if res_json.get("meta", {}).get("code") != 200:
-            raise PushError(f"Push registration failed: {res_json.get('meta')}")
+            log.warning("Push registration update failed: %s", res_json.get("meta"))
 
     async def get_push_server(self) -> tuple[str, int]:
         """Return host and port of the push LBS server."""
