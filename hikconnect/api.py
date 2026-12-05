@@ -1246,19 +1246,28 @@ class HikConnect:
 
         Set `isapi` to the `isapi` item of `get_devices()` response, the app asks such devices
         by ISAPI on the `channel_number` of the camera, see `get_cameras()`.
+        Some of them reject it (e.g. "Invalid Operation"), then the call API is asked instead.
         """
         if isapi:
-            isapi_res = await self._isapi(
-                device_serial,
-                "GET /ISAPI/VideoIntercom/callerInfo?format=json",
-                api_key="100112",
-                channel=channel_number,
-            )
-            caller_info = isapi_res.get("CallerInfo")
-            if not isinstance(caller_info, dict):
-                raise IsapiError(f"Unexpected caller info: {isapi_res!r}")
-            log.info("Got call status for device '%s' by ISAPI", device_serial)
-            return self._parse_call_status(caller_info.get("status"), caller_info)
+            try:
+                isapi_res = await self._isapi(
+                    device_serial,
+                    "GET /ISAPI/VideoIntercom/callerInfo?format=json",
+                    api_key="100112",
+                    channel=channel_number,
+                )
+                caller_info = isapi_res.get("CallerInfo")
+                if not isinstance(caller_info, dict):
+                    raise IsapiError(f"Unexpected caller info: {isapi_res!r}")
+            except IsapiError as exc:
+                log.debug(
+                    "Call status of device '%s' by ISAPI failed, asking the call API: %s",
+                    device_serial,
+                    exc,
+                )
+            else:
+                log.info("Got call status for device '%s' by ISAPI", device_serial)
+                return self._parse_call_status(caller_info.get("status"), caller_info)
 
         session_id = self.client.headers.get("sessionId")
         if session_id is None:
