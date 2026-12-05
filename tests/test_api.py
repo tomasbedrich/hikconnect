@@ -1742,6 +1742,22 @@ class TestIntercom:
             with pytest.raises(CallError):
                 await api.hangup_call(DEVICE_SERIAL, isapi=True)
 
+    async def test_call_operation_isapi_no_call(self, api):
+        """Answer pressed without a call (#86, DS-KD8003)."""
+        data = {
+            "statusCode": 4,
+            "statusString": "Invalid Operation",
+            "subStatusCode": "noRequest",
+            "errorMsg": "noRequest",
+            "errorCode": 1073770506,
+        }
+        with aioresponses() as mock:
+            mock.post(
+                ISAPI_V3_URL, payload={"meta": {"code": 200}, "data": json.dumps(data)}
+            )
+            with pytest.raises(CallError, match="^no call in progress$"):
+                await api.answer_call(DEVICE_SERIAL, isapi=True)
+
     async def test_get_relays(self, api):
         outputs = [
             {"id": 7, "name": "Gate", "status": "off", "duration": 5},

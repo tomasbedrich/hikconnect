@@ -117,6 +117,7 @@ class HikConnect:
         "noSetAlarmPassword": "set the arm/disarm password on the indoor station first",
         "1073770505": "set the arm/disarm password on the indoor station first",
         "1073784445": "enable the alarm function on the indoor station first",
+        "noRequest": "no call in progress",
     }
 
     def __init__(self):
