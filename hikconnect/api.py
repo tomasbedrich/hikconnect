@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from hikconnect import stream
 from hikconnect.exceptions import (
     CallError,
+    CaptchaRequired,
     DeviceOffline,
     IsapiError,
     LoginError,
@@ -89,7 +90,7 @@ class HikConnect:
 
     BASE_URL = "https://api.hik-connect.com"
     # handled by login(), login v2 would fail with them as well
-    LOGIN_ERRORS = (1013, 1014, 1015, 1100, 1226, 6002)
+    LOGIN_ERRORS = (1011, 1013, 1014, 1015, 1100, 1101, 1226, 6002)
 
     CALL_STATUS_MAPPING = {
         1: "idle",
@@ -127,27 +128,35 @@ class HikConnect:
         self.client = _HikConnectClient()
         self._call_status_client = ClientSession(raise_for_status=True)
 
-    async def login(self, username: str, password: str, redirect: str = ""):
+    async def login(
+        self, username: str, password: str, redirect: str = "", image_code: str = ""
+    ):
         """
         Login to HikConnect and save state for use by other methods.
 
         Like the app, the login is repeated with `redirect="1"` at the regional API domain
-        after code 1100.
+        after code 1100. After `CaptchaRequired`, repeat it with the code from `get_captcha()`.
         """
         res_json = await self._post_login(
-            username, hashlib.md5(password.encode("utf-8")).hexdigest(), redirect
+            username,
+            hashlib.md5(password.encode("utf-8")).hexdigest(),
+            redirect,
+            image_code,
         )
+        code = res_json["meta"]["code"]
 
-        if res_json["meta"]["code"] in (1013, 1014, 1226):
+        # LoginActivity.q4 of the app opens the CAPTCHA screen on 1015, which then shows
+        # 1015 as a wrong username or password (k0n)
+        if code in (1013, 1014, 1226) or (code == 1015 and image_code):
             raise LoginError(
                 "Login failed, probably wrong username/password combination."
             )
 
-        if res_json["meta"]["code"] == 1015:
-            raise LoginError(
-                "CAPTCHA hit, please login using Hik-Connect app and then retry."
-            )
-            # GET v3/captcha?account=tomasbedrich&featureCode=deadbeef => receives PNG with CATPCHA, the code must be send with next request inside `imageCode` field
+        if code == 1015:
+            raise CaptchaRequired("Login needs a CAPTCHA code.")
+
+        if code in (1011, 1101):
+            raise CaptchaRequired("Wrong CAPTCHA code.")
 
         if res_json["meta"]["code"] == 6002:
             # YSNETSDK_WEB_HARDWARE_SIGNATURE_ERROR, the app asks for a code to bind the terminal
@@ -161,7 +170,7 @@ class HikConnect:
             new_api_domain = res_json["loginArea"]["apiDomain"]
             self.BASE_URL = f"https://{new_api_domain}"
             log.debug("Switching API domain to '%s' (code 1100)", self.BASE_URL)
-            return await self.login(username, password, redirect="1")
+            return await self.login(username, password, "1", image_code)
 
         if "loginSession" not in res_json:
             raise LoginError(
@@ -204,11 +213,13 @@ class HikConnect:
         log.info("Login successful")
 
     async def _post_login(
-        self, username: str, password_md5: str, redirect: str
+        self, username: str, password_md5: str, redirect: str, image_code: str
     ) -> dict:
         """Login v6 like the app, or login v2 if it fails for an unknown reason."""
         try:
-            res_json = await self._login_v6(username, password_md5, redirect)
+            res_json = await self._login_v6(
+                username, password_md5, redirect, image_code
+            )
         except (ClientResponseError, KeyError, ValueError) as e:
             log.warning(
                 "Login v6 failed with %s: %s, trying login v2", type(e).__name__, e
@@ -226,7 +237,6 @@ class HikConnect:
         data = {
             "account": username,
             "password": password_md5,
-            # "imageCode": "",  # required when CAPTCHA is presented - plaintext captcha input
         }
         async with self.client.post(
             f"{self.BASE_URL}/v3/users/login/v2", data=data
@@ -235,7 +245,9 @@ class HikConnect:
         log.debug("Got login response '%s'", redact(res_json))
         return res_json
 
-    async def _login_v6(self, username: str, password_md5: str, redirect: str) -> dict:
+    async def _login_v6(
+        self, username: str, password_md5: str, redirect: str, image_code: str
+    ) -> dict:
         """Login like the app, the password is encrypted by the public key of the server (j1n)."""
         async with self.client.get(f"{self.BASE_URL}/v3/users/publickey") as res:
             res_json = await res.json()
@@ -259,10 +271,20 @@ class HikConnect:
             "supportSelectRegion": "false",
             "checkSign": "true",
         }
+        if image_code:
+            data["imageCode"] = image_code
         async with self.client.post(
             f"{self.BASE_URL}/v3/users/login/v6", data=data
         ) as res:
             return await res.json()
+
+    async def get_captcha(self, username: str) -> bytes:
+        """Return the CAPTCHA image to solve after `CaptchaRequired` (aqx of the app)."""
+        async with self.client.get(
+            f"{self.BASE_URL}/v3/captcha",
+            params={"account": username, "featureCode": _HikConnectClient.FEATURE_CODE},
+        ) as res:
+            return await res.read()
 
     async def refresh_login(self):
         """Refresh session_id for currently logged in user."""
@@ -1261,7 +1283,9 @@ class HikConnect:
                 # answer "Invalid Operation" when no call is in progress (issue #86).
                 if "invalidOperation" not in str(exc):
                     raise
-                log.debug("Device '%s' has no call to report by ISAPI: %s", device_serial, exc)
+                log.debug(
+                    "Device '%s' has no call to report by ISAPI: %s", device_serial, exc
+                )
                 return {"status": self.CALL_STATUS_MAPPING[1], "info": {}}
             caller_info = isapi_res.get("CallerInfo")
             if not isinstance(caller_info, dict):

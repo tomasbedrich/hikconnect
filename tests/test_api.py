@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from hikconnect.api import DeviceOffline, HikConnect, LoginError, UnlockError
-from hikconnect.exceptions import CallError, IsapiError, SnapshotError
+from hikconnect.exceptions import CallError, CaptchaRequired, IsapiError, SnapshotError
 
 pytestmark = pytest.mark.asyncio
 
@@ -211,9 +211,39 @@ class TestLogin:
     async def test_failed_login_captcha(self, api):
         with aioresponses() as mock:
             mock_login_v6(mock, {"meta": {"code": 1015}})
-            with pytest.raises(LoginError, match=".*CAPTCHA.*"):
+            with pytest.raises(CaptchaRequired, match="needs a CAPTCHA"):
                 await api.login("username", "password")
             assert api.login_valid_until is None
+            mock.get(
+                f"https://api.hik-connect.com/v3/captcha?account=username&featureCode={FEATURE_CODE}",
+                body=b"\x89PNG",
+            )
+            assert await api.get_captcha("username") == b"\x89PNG"
+
+    async def test_login_with_captcha(self, api, valid_login_response):
+        with aioresponses() as mock:
+            mock_login_v6(mock, valid_login_response)
+            await api.login("username", "password", image_code="ab12")
+            (request,) = (mock.requests or {})[
+                ("POST", yarl.URL("https://api.hik-connect.com/v3/users/login/v6"))
+            ]
+        assert request.kwargs["data"]["imageCode"] == "ab12"
+        assert api.login_valid_until is not None
+
+    @pytest.mark.parametrize(
+        "code, exception, message",
+        [
+            (1011, CaptchaRequired, "Wrong CAPTCHA"),
+            (1101, CaptchaRequired, "Wrong CAPTCHA"),
+            (1015, LoginError, "wrong username/password"),
+        ],
+    )
+    async def test_failed_login_with_captcha(self, api, code, exception, message):
+        with aioresponses() as mock:
+            mock_login_v6(mock, {"meta": {"code": code}})
+            with pytest.raises(exception, match=message) as e:
+                await api.login("username", "password", image_code="ab12")
+        assert type(e.value) is exception  # pylint: disable=unidiomatic-typecheck
 
     async def test_failed_login_terminal_binding(self, api):
         with aioresponses() as mock:
@@ -1613,7 +1643,10 @@ class TestIntercom:
             "errorCode": 1073741830,
         }
         with aioresponses() as mock:
-            mock.post(ISAPI_V3_URL, payload={"meta": {"code": 200}, "data": json.dumps(rejected)})
+            mock.post(
+                ISAPI_V3_URL,
+                payload={"meta": {"code": 200}, "data": json.dumps(rejected)},
+            )
             res = await api.get_call_status(DEVICE_SERIAL, isapi=True)
         assert res == {"status": "idle", "info": {}}
 

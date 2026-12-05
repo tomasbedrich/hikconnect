@@ -6,6 +6,10 @@ class LoginError(HikConnectError, ValueError):
     pass
 
 
+class CaptchaRequired(LoginError):
+    pass
+
+
 class DeviceOffline(HikConnectError):
     pass
 
