@@ -1585,29 +1585,27 @@ class TestIntercom:
         }
 
     @pytest.mark.parametrize(
-        "payload",
-        [
-            {"meta": {"code": 2009}},
-            {"meta": {"code": 200}, "data": "{}"},
-            {
-                "meta": {"code": 200},
-                "data": json.dumps(
-                    {"statusCode": 4, "statusString": "Invalid Operation"}
-                ),
-            },
-        ],
+        "payload", [{"meta": {"code": 2009}}, {"meta": {"code": 200}, "data": "{}"}]
     )
     async def test_get_call_status_isapi_failure(self, api, payload):
-        api.client.set_session_id("session-id")
         with aioresponses() as mock:
             mock.post(ISAPI_V3_URL, payload=payload)
-            mock.get(
-                f"{BASE_URL}/v3/devconfig/v1/call/{DEVICE_SERIAL}/status"
-                "?clientType=55&featureCode=4f41243847da693a4f356c0486114bc6&lang=en-US&sessionId=session-id",
-                payload={"meta": {"code": 200}, "data": json.dumps({"callStatus": 2})},
-            )
+            with pytest.raises(IsapiError):
+                await api.get_call_status(DEVICE_SERIAL, isapi=True)
+
+    async def test_get_call_status_isapi_no_call(self, api):
+        # the response of a DS-KD8003 while idle, issue #86
+        rejected = {
+            "statusCode": 4,
+            "statusString": "Invalid Operation",
+            "subStatusCode": "invalidOperation",
+            "errorMsg": "invalidOperation",
+            "errorCode": 1073741830,
+        }
+        with aioresponses() as mock:
+            mock.post(ISAPI_V3_URL, payload={"meta": {"code": 200}, "data": json.dumps(rejected)})
             res = await api.get_call_status(DEVICE_SERIAL, isapi=True)
-        assert res == {"status": "ringing", "info": {}}
+        assert res == {"status": "idle", "info": {}}
 
     async def test_get_call_status_ver_flag(self, api):
         api.client.set_session_id("session-id")
