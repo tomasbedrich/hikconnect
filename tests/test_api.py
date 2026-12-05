@@ -219,6 +219,25 @@ class TestLogin:
                 body=b"\x89PNG",
             )
             assert await api.get_captcha("username") == b"\x89PNG"
+            mock.get(
+                f"https://api.hik-connect.com/v3/captcha?account=username&featureCode={FEATURE_CODE}",
+                payload={"meta": {"code": 1015}},
+            )
+            with pytest.raises(LoginError, match="No CAPTCHA image"):
+                await api.get_captcha("username")
+
+    async def test_login_v2_with_captcha(self, api, valid_login_response):
+        with aioresponses() as mock:
+            mock_login_v6(mock, {"meta": {"code": 9998}})
+            mock.post(
+                "https://api.hik-connect.com/v3/users/login/v2",
+                payload=valid_login_response,
+            )
+            await api.login("username", "password", image_code="ab12")
+            (request,) = (mock.requests or {})[
+                ("POST", yarl.URL("https://api.hik-connect.com/v3/users/login/v2"))
+            ]
+        assert request.kwargs["data"]["imageCode"] == "ab12"
 
     async def test_login_with_captcha(self, api, valid_login_response):
         with aioresponses() as mock:

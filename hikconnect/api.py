@@ -238,6 +238,8 @@ class HikConnect:
             "account": username,
             "password": password_md5,
         }
+        if image_code:
+            data["imageCode"] = image_code
         async with self.client.post(
             f"{self.BASE_URL}/v3/users/login/v2", data=data
         ) as res:
@@ -284,7 +286,10 @@ class HikConnect:
             f"{self.BASE_URL}/v3/captcha",
             params={"account": username, "featureCode": _HikConnectClient.FEATURE_CODE},
         ) as res:
-            return await res.read()
+            image = await res.read()
+            if not image or image.startswith(b"{"):
+                raise LoginError(f"No CAPTCHA image, got '{image[:200]!r}'")
+            return image
 
     async def refresh_login(self):
         """Refresh session_id for currently logged in user."""
