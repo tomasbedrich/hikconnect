@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from hikconnect.api import DeviceOffline, HikConnect, LoginError, UnlockError
-from hikconnect.exceptions import IsapiError, SnapshotError
+from hikconnect.exceptions import CallError, IsapiError, SnapshotError
 
 pytestmark = pytest.mark.asyncio
 
@@ -1519,6 +1519,16 @@ async def test_answer_call_sends_username_as_handler(api, valid_login_response):
         assert any(str(u) == url for (_, u) in mock.requests)  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize("data", ['{"apiId": 3, "rc": 14}', ""])
+async def test_call_operation_rejected(api, data):
+    """The app requires "rc" 1, issue #59 had empty data and the call kept ringing."""
+    url = f"{api.BASE_URL}/v3/devconfig/v1/call/D12345678/operation?cmdId=5&handler="
+    with aioresponses() as mock:
+        mock.put(url, payload={"data": data, "meta": {"code": 200}})
+        with pytest.raises(CallError):
+            await api.hangup_call("D12345678")
+
+
 ISAPI_V2_URL = f"{BASE_URL}/api/device/isapi"
 ISAPI_V3_URL = f"{BASE_URL}/v3/userdevices/v1/isapi"
 ISAPI_OK = '{"statusCode": 1, "statusString": "OK", "subStatusCode": "ok"}'
@@ -1647,6 +1657,38 @@ class TestIntercom:
             mock.post(ISAPI_V3_URL, payload=payload)
             with pytest.raises(UnlockError):
                 await api.unlock(DEVICE_SERIAL, 1, isapi=True)
+
+    @pytest.mark.parametrize(
+        "method, cmd_type",
+        [
+            ("answer_call", "answer"),
+            ("cancel_call", "reject"),
+            ("hangup_call", "hangUp"),
+        ],
+    )
+    async def test_call_operation_isapi(self, api, method, cmd_type):
+        api._username = "foobar"
+        with aioresponses() as mock:
+            mock.post(ISAPI_V3_URL, payload={"meta": {"code": 200}, "data": ISAPI_OK})
+            await getattr(api, method)(DEVICE_SERIAL, isapi=True, channel_number=1)
+            form = _sent_form(mock)
+        assert form == {
+            "deviceSerial": DEVICE_SERIAL,
+            "channelNo": "1",
+            "apiKey": "100113",
+            "apiData": "PUT /ISAPI/VideoIntercom/callSignal?format=json\r\n"
+            '{"CallSignal":{"channelID":0,"cmdType":"%s","sessionId":"foobar"}}'
+            % cmd_type,
+        }
+
+    async def test_call_operation_isapi_failure(self, api):
+        with aioresponses() as mock:
+            mock.post(
+                ISAPI_V3_URL,
+                payload={"meta": {"code": 200}, "data": '{"statusCode": 4}'},
+            )
+            with pytest.raises(CallError):
+                await api.hangup_call(DEVICE_SERIAL, isapi=True)
 
     async def test_get_relays(self, api):
         outputs = [

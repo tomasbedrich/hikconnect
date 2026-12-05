@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from hikconnect import stream
 from hikconnect.exceptions import (
+    CallError,
     DeviceOffline,
     IsapiError,
     LoginError,
@@ -1328,47 +1329,72 @@ class HikConnect:
             "info": info,
         }
 
-    async def answer_call(self, device_serial: str):
+    async def answer_call(
+        self, device_serial: str, isapi: bool = False, channel_number: int = 1
+    ):
         """
         Send answer call request.
 
         The `device_serial` parameter can be obtained from `get_devices()` and/or `get_cameras()`.
+        Set `isapi` to the `isapi` item of `get_devices()` response, the app sends such devices
+        the call signal by ISAPI on the `channel_number` of their first camera.
+
+        Raises:
+            CallError: if the device rejected the command.
         """
+        await self._call_operation(device_serial, 2, "answer", isapi, channel_number)
+
+    async def cancel_call(
+        self, device_serial: str, isapi: bool = False, channel_number: int = 1
+    ):
+        """Send cancel (reject) call request, see `answer_call()`."""
+        await self._call_operation(device_serial, 3, "reject", isapi, channel_number)
+
+    async def hangup_call(
+        self, device_serial: str, isapi: bool = False, channel_number: int = 1
+    ):
+        """Send hangup call request, see `answer_call()`."""
+        await self._call_operation(device_serial, 5, "hangUp", isapi, channel_number)
+
+    async def _call_operation(
+        self, device_serial, cmd_id, cmd_type, isapi, channel_number
+    ):
+        handler = self._username or ""
+        if isapi:
+            signal = {"channelID": 0, "cmdType": cmd_type, "sessionId": handler}
+            try:
+                await self._isapi(
+                    device_serial,
+                    "PUT /ISAPI/VideoIntercom/callSignal?format=json",
+                    json.dumps({"CallSignal": signal}, separators=(",", ":")),
+                    api_key="100113",
+                    channel=channel_number,
+                )
+            except IsapiError as exc:
+                raise CallError(str(exc)) from exc
+            log.info(
+                "Sent call signal '%s' to device '%s' by ISAPI", cmd_type, device_serial
+            )
+            return
+
         async with self.client.put(
             f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/operation",
-            params={"cmdId": 2, "handler": self._username or ""},
+            params={"cmdId": cmd_id, "handler": handler},
         ) as res:
             res_json = await res.json()
-        log.debug("Got answer_call response '%s'", redact(res_json))
-        log.info("Answer call to device '%s'", device_serial)
-
-    async def cancel_call(self, device_serial: str):
-        """
-        Send cancel call request.
-
-        The `device_serial` parameter can be obtained from `get_devices()` and/or `get_cameras()`.
-        """
-        async with self.client.put(
-            f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/operation",
-            params={"cmdId": 3, "handler": self._username or ""},
-        ) as res:
-            res_json = await res.json()
-        log.debug("Got cancel_call response '%s'", redact(res_json))
-        log.info("Cancel call to device '%s'", device_serial)
-
-    async def hangup_call(self, device_serial: str):
-        """
-        Send hangup call request.
-
-        The `device_serial` parameter can be obtained from `get_devices()` and/or `get_cameras()`.
-        """
-        async with self.client.put(
-            f"{self.BASE_URL}/v3/devconfig/v1/call/{device_serial}/operation",
-            params={"cmdId": 5, "handler": self._username or ""},
-        ) as res:
-            res_json = await res.json()
-        log.debug("Got hangup_call response '%s'", redact(res_json))
-        log.info("Hangup call to device '%s'", device_serial)
+        log.debug("Got call operation '%s' response '%s'", cmd_type, redact(res_json))
+        # the app requires "rc" 1 like for unlock
+        try:
+            rc = json.loads(res_json["data"])["rc"]
+        except (TypeError, ValueError, KeyError) as exc:
+            raise CallError(
+                f"Unexpected call operation response: {res_json!r}"
+            ) from exc
+        if rc != 1:
+            raise CallError(
+                f"Device rejected call operation '{cmd_type}': {res_json!r}"
+            )
+        log.info("Sent call operation '%s' to device '%s'", cmd_type, device_serial)
 
     def push(
         self,
