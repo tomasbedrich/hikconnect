@@ -787,6 +787,25 @@ async def test_get_call_status_uses_dedicated_headerless_session(api):
     assert api.client.headers["clientType"] == "55"
 
 
+async def test_get_call_status_log_masks_serial(api, caplog):
+    caplog.set_level(logging.DEBUG)
+    api.client.set_session_id("session-id")
+    with aioresponses() as mock:
+        mock.get(
+            re.compile(r".*/call/D12345678/status.*"),
+            payload={
+                "meta": {"code": 200},
+                "data": '{"callStatus": 1, "callerInfo": {}}',
+                "deviceSerial": "D12345678",
+            },
+        )
+        await api.get_call_status("D12345678")
+
+    assert "D12345678" not in caplog.text
+    assert "'deviceSerial': '***678'" in caplog.text
+    assert "device '***678'" in caplog.text
+
+
 async def test_get_call_status_empty_data_means_idle(api):
     device_serial = "D12345678"
     api.client.set_session_id("session-id")

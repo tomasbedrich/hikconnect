@@ -31,7 +31,7 @@ from hikconnect.exceptions import (
     StreamError,
     UnlockError,
 )
-from hikconnect.push import Push, redact
+from hikconnect.push import Push, mask_serial, mask_serials, redact
 from hikconnect.stream import Frame
 from hikconnect.talk import Talk, open_talk
 
@@ -439,7 +439,7 @@ class HikConnect:
         ) as res:
             res_json = await res.json()
         log.debug("Got camera list response '%s'", redact(res_json))
-        log.info("Received camera info for device '%s'", device_serial)
+        log.info("Received camera info for device '%s'", mask_serial(device_serial))
         for camera in res_json["cameraInfos"]:
             yield {
                 "id": camera["cameraId"],
@@ -467,7 +467,7 @@ class HikConnect:
         ) as res:
             res_json = await res.json()
         log.debug("Got area list response '%s'", redact(res_json))
-        log.info("Received area list for device '%s'", device_serial)
+        log.info("Received area list for device '%s'", mask_serial(device_serial))
         for area in res_json["list"]:
             yield {
                 "group_id": area["groupId"],
@@ -493,7 +493,9 @@ class HikConnect:
             res_json = await res.json()
         log.debug("Got area detail response '%s'", redact(res_json))
         log.info(
-            "Received area detail for device '%s' group '%d'", device_serial, group_id
+            "Received area detail for device '%s' group '%d'",
+            mask_serial(device_serial),
+            group_id,
         )
         return [
             {
@@ -527,9 +529,11 @@ class HikConnect:
         ) as res:
             res_json = await res.json()
         log.debug("Got create area response '%s'", redact(res_json))
-        log.info("Created area '%s' on device '%s'", group_name, device_serial)
+        log.info(
+            "Created area '%s' on device '%s'", group_name, mask_serial(device_serial)
+        )
         if "groupInfo" not in res_json:
-            raise ValueError(f"API error creating area: {res_json}")
+            raise ValueError(f"API error creating area: {redact(res_json)}")
         info = res_json["groupInfo"]
         return {
             "group_id": info["groupId"],
@@ -570,7 +574,7 @@ class HikConnect:
         log.info(
             "Area '%d' on device '%s' replaced by new area '%d'",
             group_id,
-            device_serial,
+            mask_serial(device_serial),
             result["group_id"],
         )
         return result
@@ -653,7 +657,7 @@ class HikConnect:
             log.info(
                 "Area '%d' on device '%s' deleted (no members remaining)",
                 group_id,
-                device_serial,
+                mask_serial(device_serial),
             )
             return {"action": "deleted", "group_id": group_id}
 
@@ -662,7 +666,7 @@ class HikConnect:
         log.info(
             "Area '%d' on device '%s' updated -> new group_id=%d, %d member(s)",
             group_id,
-            device_serial,
+            mask_serial(device_serial),
             new_area["group_id"],
             len(new_ids),
         )
@@ -687,9 +691,11 @@ class HikConnect:
 
         meta = res_json.get("meta", {})
         if meta.get("code") != 200:
-            raise ValueError(f"API error deleting area: {res_json}")
+            raise ValueError(f"API error deleting area: {redact(res_json)}")
 
-        log.info("Deleted area '%d' on device '%s'", group_id, device_serial)
+        log.info(
+            "Deleted area '%d' on device '%s'", group_id, mask_serial(device_serial)
+        )
 
     async def set_area_defence_mode(self, device_serial: str, group_id: int, mode: int):
         """Set the defence (arm/disarm) mode for an area.
@@ -714,13 +720,13 @@ class HikConnect:
         if meta.get("code") == 70002:
             raise DeviceOffline()
         if meta.get("code") != 200:
-            raise ValueError(f"API error setting defence mode: {res_json}")
+            raise ValueError(f"API error setting defence mode: {redact(res_json)}")
 
         log.info(
             "Set defence mode '%d' for area '%d' on device '%s'",
             mode,
             group_id,
-            device_serial,
+            mask_serial(device_serial),
         )
 
     async def arm_area(self, device_serial: str, group_id: int, mode: int = 1):
@@ -795,7 +801,7 @@ class HikConnect:
                 raise UnlockError(str(exc)) from exc
             log.info(
                 "Unlocked device '%s' channel '%d' door '%d' by ISAPI",
-                device_serial,
+                mask_serial(device_serial),
                 channel_number,
                 door,
             )
@@ -809,7 +815,7 @@ class HikConnect:
 
         meta = res_json.get("meta") or {}
         if meta.get("code") != 200 or "data" not in res_json:
-            raise UnlockError(f"Unexpected unlock response: {res_json!r}")
+            raise UnlockError(f"Unexpected unlock response: {redact(res_json)!r}")
 
         try:
             data = json.loads(res_json["data"])
@@ -830,7 +836,7 @@ class HikConnect:
 
         log.info(
             "Unlocked device '%s' channel '%d' lock_index '%d'",
-            device_serial,
+            mask_serial(device_serial),
             channel_number,
             lock_index,
         )
@@ -888,7 +894,7 @@ class HikConnect:
             json.dumps({"OutputsCtrl": {"switch": "open" if is_on else "close"}}),
             api_key="100014",
         )
-        log.info("Set relay '%d' of device '%s'", relay_id, device_serial)
+        log.info("Set relay '%d' of device '%s'", relay_id, mask_serial(device_serial))
 
     async def get_intercom_capabilities(self, device_serial: str) -> dict:
         """Find out if an intercom has an alarm and scenes."""
@@ -918,7 +924,7 @@ class HikConnect:
             f"<commandType>{command}</commandType>"
             "</AlarmControlByPhoneCfg>",
         )
-        log.info("Sent '%s' to device '%s'", command, device_serial)
+        log.info("Sent '%s' to device '%s'", command, mask_serial(device_serial))
 
     async def get_scene(self, device_serial: str) -> int:
         """Get the scene of an indoor station: 1 = stay, 2 = away, 3 = sleep, 4 = custom."""
@@ -942,7 +948,7 @@ class HikConnect:
             "PUT /ISAPI/VideoIntercom/scene/nowMode?format=json",
             json.dumps({"SceneNowMode": {"sceneId": scene_id}}),
         )
-        log.info("Set scene '%d' of device '%s'", scene_id, device_serial)
+        log.info("Set scene '%d' of device '%s'", scene_id, mask_serial(device_serial))
 
     async def _isapi(
         self,
@@ -971,21 +977,25 @@ class HikConnect:
                 "cmdId": "19713",
                 "transmissionData": data,
             }
-        log.debug("Sending ISAPI request %r to device '%s'", data, device_serial)
+        log.debug(
+            "Sending ISAPI request %r to device '%s'", data, mask_serial(device_serial)
+        )
         async with self.client.post(url, data=form, timeout=self.ISAPI_TIMEOUT) as res:
             text = await res.text()
-        log.debug("Got response %r to ISAPI request '%s'", text, request)
+        log.debug("Got response %r to ISAPI request '%s'", mask_serials(text), request)
         try:
             res_json = json.loads(text)
         except ValueError as exc:
-            raise IsapiError(f"Malformed cloud response: {text!r}") from exc
+            raise IsapiError(
+                f"Malformed cloud response: {mask_serials(text)!r}"
+            ) from exc
 
         if api_key:
             is_ok = (res_json.get("meta") or {}).get("code") == 200
         else:
             is_ok = str(res_json.get("resultCode")) == "0"
         if not is_ok:
-            raise IsapiError(f"ISAPI request '{request}' failed: {res_json!r}")
+            raise IsapiError(f"ISAPI request '{request}' failed: {redact(res_json)!r}")
 
         parsed = self._parse_isapi(res_json.get("data"))
         self._check_isapi_status(request, parsed)
@@ -999,7 +1009,9 @@ class HikConnect:
         status = parsed.get("statusCode")
         # every write is confirmed by the device, reads have the status only if they fail
         if str(status) != "1" and (status is not None or request.startswith("PUT")):
-            raise IsapiError(f"Device rejected ISAPI request '{request}': {parsed!r}")
+            raise IsapiError(
+                f"Device rejected ISAPI request '{request}': {redact(parsed)!r}"
+            )
 
     @staticmethod
     def _parse_isapi(data) -> dict[str, Any]:
@@ -1051,7 +1063,7 @@ class HikConnect:
         meta = res_json.get("meta") or {}
         pic_url = (res_json.get("captureInfo") or {}).get("picUrl")
         if meta.get("code") != 200 or not pic_url:
-            raise SnapshotError(f"Unexpected capture response: {res_json!r}")
+            raise SnapshotError(f"Unexpected capture response: {redact(res_json)!r}")
 
         # picUrl points to a storage server, do not leak the session there
         with self.client.without_session_id():
@@ -1059,7 +1071,7 @@ class HikConnect:
                 image = await res.read()
         log.info(
             "Got snapshot of device '%s' channel '%d' (%d bytes)",
-            device_serial,
+            mask_serial(device_serial),
             channel_number,
             len(image),
         )
@@ -1178,7 +1190,7 @@ class HikConnect:
         tokens = res_json.get("tokenArray") or []
         log.debug("Got %d stream tokens", len(tokens))
         if not tokens:
-            raise StreamError(f"Unable to get stream tokens: {res_json!r}")
+            raise StreamError(f"Unable to get stream tokens: {redact(res_json)!r}")
         return tokens
 
     @asynccontextmanager
@@ -1228,7 +1240,7 @@ class HikConnect:
                 break
         if not tts or not tts.get("domain") or not tts.get("port"):
             raise StreamError(
-                f"Device '{device_serial}' has no cloud talk server: {res_json!r}"
+                f"Device '{mask_serial(device_serial)}' has no cloud talk server: {redact(res_json)!r}"
             )
         return tts
 
@@ -1258,11 +1270,11 @@ class HikConnect:
             vtm = res_json.get("streamServerConfig")
         if not vtm or not vtm.get("domain") or not vtm.get("port"):
             raise StreamError(
-                f"Device '{device_serial}' has no cloud stream server: {res_json!r}"
+                f"Device '{mask_serial(device_serial)}' has no cloud stream server: {redact(res_json)!r}"
             )
         log.info(
             "Got stream server for device '%s', ECDH key: %s",
-            device_serial,
+            mask_serial(device_serial),
             "yes" if public_key else "no",
         )
         return vtm, public_key
@@ -1290,13 +1302,17 @@ class HikConnect:
                 if "invalidOperation" not in str(exc):
                     raise
                 log.debug(
-                    "Device '%s' has no call to report by ISAPI: %s", device_serial, exc
+                    "Device '%s' has no call to report by ISAPI: %s",
+                    mask_serial(device_serial),
+                    exc,
                 )
                 return {"status": self.CALL_STATUS_MAPPING[1], "info": {}}
             caller_info = isapi_res.get("CallerInfo")
             if not isinstance(caller_info, dict):
                 raise IsapiError(f"Unexpected caller info: {isapi_res!r}")
-            log.info("Got call status for device '%s' by ISAPI", device_serial)
+            log.info(
+                "Got call status for device '%s' by ISAPI", mask_serial(device_serial)
+            )
             return self._parse_call_status(caller_info.get("status"), caller_info)
 
         session_id = self.client.headers.get("sessionId")
@@ -1318,7 +1334,7 @@ class HikConnect:
             res_json = await res.json()
 
         log.debug("Got call status response '%s'", redact(res_json))
-        log.info("Got call status for device '%s'", device_serial)
+        log.info("Got call status for device '%s'", mask_serial(device_serial))
 
         meta = res_json.get("meta") or {}
         code = meta.get("code")
@@ -1403,7 +1419,9 @@ class HikConnect:
             except IsapiError as exc:
                 raise CallError(str(exc)) from exc
             log.info(
-                "Sent call signal '%s' to device '%s' by ISAPI", cmd_type, device_serial
+                "Sent call signal '%s' to device '%s' by ISAPI",
+                cmd_type,
+                mask_serial(device_serial),
             )
             return
 
@@ -1418,13 +1436,17 @@ class HikConnect:
             rc = json.loads(res_json["data"])["rc"]
         except (TypeError, ValueError, KeyError) as exc:
             raise CallError(
-                f"Unexpected call operation response: {res_json!r}"
+                f"Unexpected call operation response: {redact(res_json)!r}"
             ) from exc
         if rc != 1:
             raise CallError(
-                f"Device rejected call operation '{cmd_type}': {res_json!r}"
+                f"Device rejected call operation '{cmd_type}': {redact(res_json)!r}"
             )
-        log.info("Sent call operation '%s' to device '%s'", cmd_type, device_serial)
+        log.info(
+            "Sent call operation '%s' to device '%s'",
+            cmd_type,
+            mask_serial(device_serial),
+        )
 
     def push(
         self,

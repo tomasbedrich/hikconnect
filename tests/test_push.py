@@ -42,6 +42,21 @@ def test_redact():
     }
 
 
+def test_mask_serial():
+    assert push.mask_serial("D12345678") == "***678"
+    assert push.mask_serial("ab") == "***"
+    ext = (
+        "14,2026-12-05 14:48:04,D12345678,0,4,2026-D12345678-1,eyJoYW5kbGVyIjoiYm9iIn0="
+    )
+    assert push.redact({"serial": "D12345678", "ext": ext}) == {
+        "serial": "***678",
+        "ext": '14,2026-12-05 14:48:04,***678,0,4,2026-***678-1,{"handler": "***"}',
+    }
+    assert (
+        push.mask_serials('{"deviceSerial":"D12345678"}') == '{"deviceSerial":"***678"}'
+    )
+
+
 async def test_log_hides_user_id(caplog):
     with socket.socket() as closed:
         closed.bind(("127.0.0.1", 0))

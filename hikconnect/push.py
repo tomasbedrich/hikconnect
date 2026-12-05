@@ -18,6 +18,7 @@ import os
 import re
 import struct
 import time
+from base64 import b64decode
 from typing import Any, Callable
 
 from cryptography.hazmat.primitives import padding
@@ -267,6 +268,7 @@ SECRET_KEYS = {
     "confusedPhone",
     "email",
     "externalIp",
+    "handler",
     "netIp",
     "password",
     "phone",
@@ -279,19 +281,73 @@ SECRET_KEYS = {
     "username",
     "wanIp",
 }
+# device serial numbers, they are masked, not hidden
+SERIAL_KEYS = {
+    "DevSerial",
+    "SubSerial",
+    "deviceSerial",
+    "fullSerial",
+    "groupDevSerial",
+    "serial",
+    "subSerial",
+}
+SERIAL_IN_TEXT = re.compile(
+    r"(?i)(serial\w*(?:[\"']?\s*[:=]\s*[\"']?|>))([A-Za-z0-9-]{4,})"
+)
+EXT_SERIAL_FIELD = {"1": 2, "3": 3, "14": 2}
+
+
+def mask_serial(serial: Any) -> str:
+    """Keep the last 3 characters of a device serial number, the logs are public."""
+    serial = str(serial)
+    return "***" + serial[-3:] if len(serial) > 3 else "***"
+
+
+def mask_serials(text: str) -> str:
+    """Mask serial numbers in a JSON or XML text."""
+    return SERIAL_IN_TEXT.sub(lambda m: m[1] + mask_serial(m[2]), text)
+
+
+def _redact_ext(ext: str) -> str:
+    """Mask the serial in the `ext` of a push message, JSON or comma separated."""
+    if ext.startswith("{"):
+        try:
+            return json.dumps(redact(json.loads(ext)))
+        except ValueError:
+            return redact(ext)
+    fields = ext.split(",")
+    if fields[0] == "99" and len(fields) >= 4:
+        return redact(mask_serials(ext))
+    index = EXT_SERIAL_FIELD.get(fields[0])
+    serial = fields[index] if index is not None and len(fields) >= 5 else None
+    for i, field in enumerate(fields):
+        try:
+            fields[i] = json.dumps(redact(json.loads(b64decode(field, validate=True))))
+        except ValueError:
+            if serial:
+                fields[i] = field.replace(serial, mask_serial(serial))
+    return redact(",".join(fields))
 
 
 def redact(value: Any) -> Any:
     """Hide credentials, personal data and links (they can carry tokens), the logs are public."""
     if isinstance(value, dict):
-        return {
-            k: "***" if k in SECRET_KEYS and v else redact(v) for k, v in value.items()
-        }
+        return {k: _redact_item(k, v) for k, v in value.items()}
     if isinstance(value, list):
         return [redact(v) for v in value]
     if isinstance(value, str):
-        return re.sub(r"https?://[^\s,]+", "<url>", value)
+        return re.sub(r"https?://[^\s,]+", "<url>", mask_serials(value))
     return value
+
+
+def _redact_item(key: str, value: Any) -> Any:
+    if key in SECRET_KEYS and value:
+        return "***"
+    if key in SERIAL_KEYS and isinstance(value, str) and value:
+        return mask_serial(value)
+    if key == "ext" and isinstance(value, str):
+        return _redact_ext(value)
+    return redact(value)
 
 
 class Push:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
