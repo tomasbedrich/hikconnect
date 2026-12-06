@@ -31,7 +31,8 @@ from hikconnect.exceptions import (
     StreamError,
     UnlockError,
 )
-from hikconnect.push import Push, mask_serial, mask_serials, redact
+from hikconnect.push import Push
+from hikconnect.redact import mask_serial, mask_serials, redact, redact_error
 from hikconnect.stream import Frame
 from hikconnect.talk import Talk, open_talk
 
@@ -223,7 +224,9 @@ class HikConnect:
             )
         except (ClientResponseError, KeyError, ValueError) as e:
             log.warning(
-                "Login v6 failed with %s: %s, trying login v2", type(e).__name__, e
+                "Login v6 failed with %s: %s, trying login v2",
+                type(e).__name__,
+                redact_error(e),
             )
         else:
             log.debug("Got login v6 response '%s'", redact(res_json))
@@ -766,6 +769,7 @@ class HikConnect:
         device_serial: str,
         channel_number: int,
         lock_index: int = 0,
+        *,
         isapi: bool = False,
     ):
         """
@@ -1280,7 +1284,7 @@ class HikConnect:
         return vtm, public_key
 
     async def get_call_status(
-        self, device_serial: str, isapi: bool = False, channel_number: int = 1
+        self, device_serial: str, *, isapi: bool = False, channel_number: int = 1
     ):
         """
         Get call status of an intercom.
@@ -1376,7 +1380,7 @@ class HikConnect:
         }
 
     async def answer_call(
-        self, device_serial: str, isapi: bool = False, channel_number: int = 1
+        self, device_serial: str, *, isapi: bool = False, channel_number: int = 1
     ):
         """
         Send answer call request.
@@ -1391,13 +1395,13 @@ class HikConnect:
         await self._call_operation(device_serial, 2, "answer", isapi, channel_number)
 
     async def cancel_call(
-        self, device_serial: str, isapi: bool = False, channel_number: int = 1
+        self, device_serial: str, *, isapi: bool = False, channel_number: int = 1
     ):
         """Send cancel (reject) call request, see `answer_call()`."""
         await self._call_operation(device_serial, 3, "reject", isapi, channel_number)
 
     async def hangup_call(
-        self, device_serial: str, isapi: bool = False, channel_number: int = 1
+        self, device_serial: str, *, isapi: bool = False, channel_number: int = 1
     ):
         """Send hangup call request, see `answer_call()`."""
         await self._call_operation(device_serial, 5, "hangUp", isapi, channel_number)

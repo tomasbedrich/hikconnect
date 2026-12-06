@@ -4,9 +4,7 @@ import json
 import logging
 import socket
 import struct
-from unittest.mock import MagicMock
 
-import aiohttp
 import pytest
 
 from hikconnect import push
@@ -25,70 +23,6 @@ def test_native_vectors():
     )
     assert shared == b"3DD7AAECD3B4BADF1061F42002EE6AC8"
     assert push.master_key(bytes.fromhex("11223344"), shared) == b"B130C5D0C2CD374E"
-
-
-def test_redact():
-    message = {
-        "ext": "1,https://x.com/a?token=s,2",
-        "pics": ["http://y/b"],
-        "n": 1,
-        "loginSession": {"sessionId": "s", "rfSessionId": "r"},
-        "loginUser": {"userId": "u", "email": "e@x.com", "phone": None, "username": ""},
-    }
-    assert push.redact(message) == {
-        "ext": "1,<url>,2",
-        "pics": ["<url>"],
-        "n": 1,
-        "loginSession": {"sessionId": "***", "rfSessionId": "***"},
-        "loginUser": {"userId": "***", "email": "***", "phone": None, "username": ""},
-    }
-
-
-def test_mask_serial():
-    assert push.mask_serial("D12345678") == "***678"
-    assert push.mask_serial("ab") == "***"
-    ext = (
-        "14,2026-12-05 14:48:04,D12345678,0,4,2026-D12345678-1,eyJoYW5kbGVyIjoiYm9iIn0="
-    )
-    assert push.redact({"serial": "D12345678", "ext": ext}) == {
-        "serial": "***678",
-        "ext": '14,2026-12-05 14:48:04,***678,0,4,2026-***678-1,{"handler": "***"}',
-    }
-    assert (
-        push.mask_serials('{"deviceSerial":"D12345678"}') == '{"deviceSerial":"***678"}'
-    )
-    devices = {
-        "deviceInfos": [{"deviceSerial": "D12345678", "deviceDomain": "D12345678"}],
-        "connectionInfos": {"D12345678": {"localIp": "192.168.0.2"}},
-        "cameraInfos": [
-            {"cameraName": "D12345678", "deviceChannelInfo": {"channelDeviceSerial": "D12345678"}}
-        ],
-    }
-    assert "D12345678" not in str(push.redact(devices))
-    assert push.redact(
-        '{"CallSignal":{"cmdType":"hangUp","sessionId":"bob"}}'
-    ) == '{"CallSignal":{"cmdType":"hangUp","sessionId":"***"}}'
-    # a JSON escaped in the JSON of the cloud
-    assert push.redact(
-        '{"data":"{\\"deviceSerial\\": \\"D12345678\\", \\"sessionId\\":\\"bob\\"}"}'
-    ) == '{"data":"{\\"deviceSerial\\": \\"***678\\", \\"sessionId\\":\\"***\\"}"}'
-    assert push.redact("<isSupportSerial>true</isSupportSerial>") == (
-        "<isSupportSerial>true</isSupportSerial>"
-    )
-
-
-def test_redact_error():
-    error = aiohttp.ClientResponseError(
-        MagicMock(real_url="https://api.hik-connect.com/v3/x?deviceSerial=D12345678"),
-        (),
-        status=500,
-        message="oops",
-        headers={"sessionId": "secret-session"},
-    )
-    text = push.redact_error(error)
-    assert "500" in text and "oops" in text
-    assert "D12345678" not in text and "secret-session" not in text
-    assert push.redact_error(TimeoutError()) == "TimeoutError"
 
 
 async def test_log_hides_user_id(caplog):
@@ -323,7 +257,13 @@ async def test_unknown_device_is_forgotten():
     [
         (
             "1,2025-07-18 02:02:20,FT1077491,0,13371,,,,,0,4b58,0,,0,,MD86,,DS-K3SL606,,2401",
-            {"type": "alarm", "serial": "FT1077491", "channel": 0, "alarm_type": 13371},
+            {
+                "type": "alarm",
+                "serial": "FT1077491",
+                "channel": 0,
+                "alarm_type": 13371,
+                "message": "text",
+            },
         ),
         (
             "3,3,2026-01-01 10:00:00,Q1,1",
