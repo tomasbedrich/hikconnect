@@ -978,11 +978,11 @@ class HikConnect:
                 "transmissionData": data,
             }
         log.debug(
-            "Sending ISAPI request %r to device '%s'", data, mask_serial(device_serial)
+            "Sending ISAPI request %r to device '%s'", redact(data), mask_serial(device_serial)
         )
         async with self.client.post(url, data=form, timeout=self.ISAPI_TIMEOUT) as res:
             text = await res.text()
-        log.debug("Got response %r to ISAPI request '%s'", mask_serials(text), request)
+        log.debug("Got response %r to ISAPI request '%s'", redact(text), request)
         try:
             res_json = json.loads(text)
         except ValueError as exc:

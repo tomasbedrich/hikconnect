@@ -55,6 +55,17 @@ def test_mask_serial():
     assert (
         push.mask_serials('{"deviceSerial":"D12345678"}') == '{"deviceSerial":"***678"}'
     )
+    devices = {
+        "deviceInfos": [{"deviceSerial": "D12345678", "deviceDomain": "D12345678"}],
+        "connectionInfos": {"D12345678": {"localIp": "192.168.0.2"}},
+        "cameraInfos": [
+            {"cameraName": "D12345678", "deviceChannelInfo": {"channelDeviceSerial": "D12345678"}}
+        ],
+    }
+    assert "D12345678" not in str(push.redact(devices))
+    assert push.redact(
+        '{"CallSignal":{"cmdType":"hangUp","sessionId":"bob"}}'
+    ) == '{"CallSignal":{"cmdType":"hangUp","sessionId":"***"}}'
 
 
 async def test_log_hides_user_id(caplog):

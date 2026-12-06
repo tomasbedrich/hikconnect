@@ -281,20 +281,11 @@ SECRET_KEYS = {
     "username",
     "wanIp",
 }
-# device serial numbers, they are masked, not hidden
-SERIAL_KEYS = {
-    "DevSerial",
-    "SubSerial",
-    "deviceSerial",
-    "fullSerial",
-    "groupDevSerial",
-    "serial",
-    "subSerial",
-}
 SERIAL_IN_TEXT = re.compile(
     r"(?i)(serial\w*(?:[\"']?\s*[:=]\s*[\"']?|>))([A-Za-z0-9-]{4,})"
 )
 EXT_SERIAL_FIELD = {"1": 2, "3": 3, "14": 2}
+SECRET_IN_TEXT = re.compile(r'("(?:' + "|".join(SECRET_KEYS) + r')"\s*:\s*")[^"]*"')
 
 
 def mask_serial(serial: Any) -> str:
@@ -331,23 +322,56 @@ def _redact_ext(ext: str) -> str:
 
 def redact(value: Any) -> Any:
     """Hide credentials, personal data and links (they can carry tokens), the logs are public."""
+    serials: set[str] = set()
+    _collect_serials(value, serials)
+    return _redact(value, serials)
+
+
+def _collect_serials(value: Any, serials: set[str]) -> None:
     if isinstance(value, dict):
-        return {k: _redact_item(k, v) for k, v in value.items()}
+        for k, v in value.items():
+            if _is_serial_key(k) and isinstance(v, str) and len(v) > 3:
+                serials.add(v)
+            _collect_serials(v, serials)
+    elif isinstance(value, list):
+        for v in value:
+            _collect_serials(v, serials)
+
+
+def _is_serial_key(key: Any) -> bool:
+    return isinstance(key, str) and key.lower().endswith("serial")
+
+
+def _redact(value: Any, serials: set[str]) -> Any:
+    if isinstance(value, dict):
+        return {
+            _redact_text(k, serials): _redact_item(k, v, serials)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [redact(v) for v in value]
+        return [_redact(v, serials) for v in value]
     if isinstance(value, str):
-        return re.sub(r"https?://[^\s,]+", "<url>", mask_serials(value))
+        return _redact_text(value, serials)
     return value
 
 
-def _redact_item(key: str, value: Any) -> Any:
+def _redact_text(text: Any, serials: set[str]) -> Any:
+    if not isinstance(text, str):
+        return text
+    for serial in serials:
+        text = text.replace(serial, mask_serial(serial))
+    text = SECRET_IN_TEXT.sub(r'\1***"', mask_serials(text))
+    return re.sub(r"https?://[^\s,]+", "<url>", text)
+
+
+def _redact_item(key: str, value: Any, serials: set[str]) -> Any:
     if key in SECRET_KEYS and value:
         return "***"
-    if key in SERIAL_KEYS and isinstance(value, str) and value:
+    if _is_serial_key(key) and isinstance(value, str) and value:
         return mask_serial(value)
     if key == "ext" and isinstance(value, str):
         return _redact_ext(value)
-    return redact(value)
+    return _redact(value, serials)
 
 
 class Push:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
