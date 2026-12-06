@@ -1612,7 +1612,7 @@ def _sent_form(mock):
     return call.kwargs["data"]
 
 
-class TestIntercom:
+class TestIntercom:  # pylint: disable=too-many-public-methods
     """Formats come from the app and ISAPI docs, none of them was captured from a device."""
 
     @pytest.mark.parametrize(
@@ -1738,7 +1738,7 @@ class TestIntercom:
         ],
     )
     async def test_call_operation_isapi(self, api, method, cmd_type):
-        api._username = "foobar"
+        api._username = "foobar"  # pylint: disable=protected-access
         with aioresponses() as mock:
             mock.post(ISAPI_V3_URL, payload={"meta": {"code": 200}, "data": ISAPI_OK})
             await getattr(api, method)(DEVICE_SERIAL, isapi=True, channel_number=1)

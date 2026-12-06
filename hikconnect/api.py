@@ -982,7 +982,9 @@ class HikConnect:
                 "transmissionData": data,
             }
         log.debug(
-            "Sending ISAPI request %r to device '%s'", redact(data), mask_serial(device_serial)
+            "Sending ISAPI request %r to device '%s'",
+            redact(data),
+            mask_serial(device_serial),
         )
         async with self.client.post(url, data=form, timeout=self.ISAPI_TIMEOUT) as res:
             text = await res.text()

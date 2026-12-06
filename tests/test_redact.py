@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock
 
 import aiohttp
+from multidict import CIMultiDict
 
 from hikconnect import redact
 
@@ -33,23 +34,31 @@ def test_mask_serial():
         "ext": '14,2026-12-05 14:48:04,***678,0,4,2026-***678-1,{"handler": "***"}',
     }
     assert (
-        redact.mask_serials('{"deviceSerial":"D12345678"}') == '{"deviceSerial":"***678"}'
+        redact.mask_serials('{"deviceSerial":"D12345678"}')
+        == '{"deviceSerial":"***678"}'
     )
     devices = {
         "deviceInfos": [{"deviceSerial": "D12345678", "deviceDomain": "D12345678"}],
         "connectionInfos": {"D12345678": {"localIp": "192.168.0.2"}},
         "cameraInfos": [
-            {"cameraName": "D12345678", "deviceChannelInfo": {"channelDeviceSerial": "D12345678"}}
+            {
+                "cameraName": "D12345678",
+                "deviceChannelInfo": {"channelDeviceSerial": "D12345678"},
+            }
         ],
     }
     assert "D12345678" not in str(redact.redact(devices))
-    assert redact.redact(
-        '{"CallSignal":{"cmdType":"hangUp","sessionId":"bob"}}'
-    ) == '{"CallSignal":{"cmdType":"hangUp","sessionId":"***"}}'
+    assert (
+        redact.redact('{"CallSignal":{"cmdType":"hangUp","sessionId":"bob"}}')
+        == '{"CallSignal":{"cmdType":"hangUp","sessionId":"***"}}'
+    )
     # a JSON escaped in the JSON of the cloud
-    assert redact.redact(
-        '{"data":"{\\"deviceSerial\\": \\"D12345678\\", \\"sessionId\\":\\"bob\\"}"}'
-    ) == '{"data":"{\\"deviceSerial\\": \\"***678\\", \\"sessionId\\":\\"***\\"}"}'
+    assert (
+        redact.redact(
+            '{"data":"{\\"deviceSerial\\": \\"D12345678\\", \\"sessionId\\":\\"bob\\"}"}'
+        )
+        == '{"data":"{\\"deviceSerial\\": \\"***678\\", \\"sessionId\\":\\"***\\"}"}'
+    )
     assert redact.redact("<isSupportSerial>true</isSupportSerial>") == (
         "<isSupportSerial>true</isSupportSerial>"
     )
@@ -61,7 +70,7 @@ def test_redact_error():
         (),
         status=500,
         message="oops",
-        headers={"sessionId": "secret-session"},
+        headers=CIMultiDict(sessionId="secret-session"),
     )
     text = redact.redact_error(error)
     assert "500" in text and "oops" in text
