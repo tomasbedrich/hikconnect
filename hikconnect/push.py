@@ -18,7 +18,7 @@ import os
 import re
 import struct
 import time
-from typing import Any, Callable
+from typing import Callable
 
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
