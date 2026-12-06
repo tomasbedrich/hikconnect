@@ -4,7 +4,9 @@ import json
 import logging
 import socket
 import struct
+from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
 
 from hikconnect import push
@@ -66,6 +68,27 @@ def test_mask_serial():
     assert push.redact(
         '{"CallSignal":{"cmdType":"hangUp","sessionId":"bob"}}'
     ) == '{"CallSignal":{"cmdType":"hangUp","sessionId":"***"}}'
+    # a JSON escaped in the JSON of the cloud
+    assert push.redact(
+        '{"data":"{\\"deviceSerial\\": \\"D12345678\\", \\"sessionId\\":\\"bob\\"}"}'
+    ) == '{"data":"{\\"deviceSerial\\": \\"***678\\", \\"sessionId\\":\\"***\\"}"}'
+    assert push.redact("<isSupportSerial>true</isSupportSerial>") == (
+        "<isSupportSerial>true</isSupportSerial>"
+    )
+
+
+def test_redact_error():
+    error = aiohttp.ClientResponseError(
+        MagicMock(real_url="https://api.hik-connect.com/v3/x?deviceSerial=D12345678"),
+        (),
+        status=500,
+        message="oops",
+        headers={"sessionId": "secret-session"},
+    )
+    text = push.redact_error(error)
+    assert "500" in text and "oops" in text
+    assert "D12345678" not in text and "secret-session" not in text
+    assert push.redact_error(TimeoutError()) == "TimeoutError"
 
 
 async def test_log_hides_user_id(caplog):

@@ -266,6 +266,7 @@ SECRET_KEYS = {
     "apiKey",
     "confusedEmail",
     "confusedPhone",
+    "confusedUsername",
     "email",
     "externalIp",
     "handler",
@@ -281,11 +282,14 @@ SECRET_KEYS = {
     "username",
     "wanIp",
 }
+# also in a JSON escaped in another JSON; a serial has a digit, `<isSupportSerial>true` has not
 SERIAL_IN_TEXT = re.compile(
-    r"(?i)(serial\w*(?:[\"']?\s*[:=]\s*[\"']?|>))([A-Za-z0-9-]{4,})"
+    r"(?i)(serial\w*(?:\\*[\"']?\s*[:=]\s*\\*[\"']?|>))(?=[A-Za-z-]*\d)([A-Za-z0-9-]{4,})"
 )
 EXT_SERIAL_FIELD = {"1": 2, "3": 3, "14": 2}
-SECRET_IN_TEXT = re.compile(r'("(?:' + "|".join(SECRET_KEYS) + r')"\s*:\s*")[^"]*"')
+SECRET_IN_TEXT = re.compile(
+    r'(\\*"(?:' + "|".join(SECRET_KEYS) + r')\\*"\s*:\s*\\*")[^"\\]*'
+)
 
 
 def mask_serial(serial: Any) -> str:
@@ -327,6 +331,11 @@ def redact(value: Any) -> Any:
     return _redact(value, serials)
 
 
+def redact_error(exc: BaseException) -> str:
+    """Text of an error for a log, a ClientResponseError carries the URL and the session headers."""
+    return redact(str(exc)) or type(exc).__name__
+
+
 def _collect_serials(value: Any, serials: set[str]) -> None:
     if isinstance(value, dict):
         for k, v in value.items():
@@ -360,7 +369,7 @@ def _redact_text(text: Any, serials: set[str]) -> Any:
         return text
     for serial in serials:
         text = text.replace(serial, mask_serial(serial))
-    text = SECRET_IN_TEXT.sub(r'\1***"', mask_serials(text))
+    text = SECRET_IN_TEXT.sub(r"\1***", mask_serials(text))
     return re.sub(r"https?://[^\s,]+", "<url>", text)
 
 
@@ -631,7 +640,7 @@ class Push:  # pylint: disable=too-many-instance-attributes,too-few-public-metho
         except ForcedOffline:
             raise
         except (ValueError, TypeError, AttributeError, struct.error, PushError) as e:
-            log.warning("Ignoring invalid push message on '%s': %r", topic, e)
+            log.warning("Ignoring invalid push message: %s", redact_error(e))
         return bool(qos)
 
     def _receive(self, topic: str, payload: bytes, session: bytes) -> None:

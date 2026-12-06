@@ -640,7 +640,7 @@ class HikConnect:
                     break
             if group_name is None:
                 raise LookupError(
-                    f"Area with group_id={group_id} not found on device '{device_serial}'."
+                    f"Area with group_id={group_id} not found on device '{mask_serial(device_serial)}'."
                 )
 
         # Build new member list: (current ∪ add_ids) \ remove_ids, preserving order
@@ -822,7 +822,7 @@ class HikConnect:
             rc = data["rc"]
         except (TypeError, ValueError, KeyError) as exc:
             raise UnlockError(
-                f"Malformed unlock response data: {res_json['data']!r}"
+                f"Malformed unlock response data: {redact(res_json['data'])!r}"
             ) from exc
 
         # Empirically, "rc" 1 means the command was actually relayed to and executed by the
@@ -832,7 +832,7 @@ class HikConnect:
         # The exact meaning of every "rc" value is not documented anywhere; treat anything but
         # 1 as a failure until proven otherwise.
         if rc != 1:
-            raise UnlockError(f"Device rejected unlock command: {data!r}")
+            raise UnlockError(f"Device rejected unlock command: {redact(data)!r}")
 
         log.info(
             "Unlocked device '%s' channel '%d' lock_index '%d'",
@@ -1022,9 +1022,9 @@ class HikConnect:
                 return {el.tag.split("}")[-1]: (el.text or "").strip() for el in root}
             parsed = json.loads(data)
         except (AttributeError, ValueError, ElementTree.ParseError) as exc:
-            raise IsapiError(f"Malformed ISAPI response: {data!r}") from exc
+            raise IsapiError(f"Malformed ISAPI response: {redact(data)!r}") from exc
         if not isinstance(parsed, dict):
-            raise IsapiError(f"Malformed ISAPI response: {data!r}")
+            raise IsapiError(f"Malformed ISAPI response: {redact(data)!r}")
         return parsed
 
     # ------------------------------------------------------------------
@@ -1309,7 +1309,7 @@ class HikConnect:
                 return {"status": self.CALL_STATUS_MAPPING[1], "info": {}}
             caller_info = isapi_res.get("CallerInfo")
             if not isinstance(caller_info, dict):
-                raise IsapiError(f"Unexpected caller info: {isapi_res!r}")
+                raise IsapiError(f"Unexpected caller info: {redact(isapi_res)!r}")
             log.info(
                 "Got call status for device '%s' by ISAPI", mask_serial(device_serial)
             )
