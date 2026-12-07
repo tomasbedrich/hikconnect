@@ -1700,6 +1700,18 @@ class TestIntercom:  # pylint: disable=too-many-public-methods
             res = await api.get_call_status(DEVICE_SERIAL)
         assert res == {"status": "ringing", "info": {}}
 
+    async def test_get_call_status_ver_flag_without_status(self, api):
+        api.client.set_session_id("session-id")
+        data = {"verFlag": 1, "callStatus": 2, "callerInfo": {"buildingNo": 1}}
+        with aioresponses() as mock:
+            mock.get(
+                f"{BASE_URL}/v3/devconfig/v1/call/{DEVICE_SERIAL}/status"
+                "?clientType=55&featureCode=4f41243847da693a4f356c0486114bc6&lang=en-US&sessionId=session-id",
+                payload={"meta": {"code": 200}, "data": json.dumps(data)},
+            )
+            res = await api.get_call_status(DEVICE_SERIAL)
+        assert res == {"status": "ringing", "info": {"building_number": 1}}
+
     async def test_unlock_isapi(self, api):
         with aioresponses() as mock:
             mock.post(

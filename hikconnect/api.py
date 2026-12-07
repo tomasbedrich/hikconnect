@@ -1355,10 +1355,10 @@ class HikConnect:
 
         data = json.loads(res_json["data"])
         caller_info = data.get("callerInfo") or {}
-        # the app takes the status from the caller info if "verFlag" is 1
-        if data.get("verFlag") == 1:
-            return self._parse_call_status(caller_info.get("status"), caller_info)
-        return self._parse_call_status(data.get("callStatus"), caller_info)
+        # the app takes the status from the caller info if "verFlag" is 1, some firmwares
+        # send it only in "callStatus" (issue #90)
+        status = caller_info.get("status") if data.get("verFlag") == 1 else None
+        return self._parse_call_status(status or data.get("callStatus"), caller_info)
 
     def _parse_call_status(self, raw_status, caller_info):
         try:
