@@ -40,6 +40,8 @@ log = logging.getLogger(__name__)
 
 # HcPushManager.buildLoginParam and j1n.d() of the app: the LongLink is registered by the login
 # and by each session refresh
+# the least time between two session refreshes which repeat a failed push registration
+PUSH_REFRESH_INTERVAL = 600
 PUSH_REGISTRATION = {
     "pushRegisterJson": '[{"channel":99}]',
     "pushExtJson": '{"language":"default"}',
@@ -127,6 +129,7 @@ class HikConnect:
         self._user_id = None
         self.login_valid_until = None
         self._push_registered = False
+        self._push_refreshed_at = -float(PUSH_REFRESH_INTERVAL)
         self.client = _HikConnectClient()
         self._call_status_client = ClientSession(raise_for_status=True)
 
@@ -1467,10 +1470,22 @@ class HikConnect:
         client each time, see `Push`. Messages can be parsed by `push.parse_message()`.
         """
 
+        async def refresh():
+            await self.refresh_login()
+            self._push_refreshed_at = time.monotonic()
+
         async def credentials():
             if not self._push_registered:
-                await self.refresh_login()
-            await self.register_push()
+                await refresh()
+            if (
+                not await self.register_push()
+                and time.monotonic() - self._push_refreshed_at >= PUSH_REFRESH_INTERVAL
+            ):
+                # a login right after the previous push connection ended can lose the
+                # registration, the LBS then rejects with 10005 (home-assistant-hikconnect#90)
+                log.info("Refreshing the session to register the push again")
+                await refresh()
+                await self.register_push()
             host, port = await self.get_push_server()
             # ezdevsdk_mobile_init, the app sends its hardware code also as the featureCode
             client = _HikConnectClient
@@ -1479,11 +1494,12 @@ class HikConnect:
 
         return Push(credentials, on_message, state, on_state)
 
-    async def register_push(self):
+    async def register_push(self) -> bool:
         """
         Update the push registration like the app after a token change (HcPushManager).
 
-        The login and the session refresh register the push already, a failure is only logged.
+        The login and the session refresh register the push already. Return whether the cloud
+        accepted it, a failure is only logged.
         """
         async with self.client.put(
             f"{self.BASE_URL}/v3/push/token",
@@ -1493,6 +1509,8 @@ class HikConnect:
         log.debug("Got push registration response '%s'", redact(res_json))
         if res_json.get("meta", {}).get("code") != 200:
             log.warning("Push registration update failed: %s", res_json.get("meta"))
+            return False
+        return True
 
     async def get_push_server(self) -> tuple[str, int]:
         """Return host and port of the push LBS server."""

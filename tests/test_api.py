@@ -13,7 +13,13 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from hikconnect.api import DeviceOffline, HikConnect, LoginError, UnlockError
+from hikconnect.api import (
+    PUSH_REFRESH_INTERVAL,
+    DeviceOffline,
+    HikConnect,
+    LoginError,
+    UnlockError,
+)
 from hikconnect.exceptions import CallError, CaptchaRequired, IsapiError, SnapshotError
 
 pytestmark = pytest.mark.asyncio
@@ -1956,6 +1962,39 @@ async def test_push_credentials(api, valid_login_response):
         f"MOBILE:HikConnect2022:foobar:{FEATURE_CODE}",
         session_id,
     )
+
+
+async def test_push_credentials_refresh_after_failed_registration(
+    api, valid_login_response, refresh_login_response, monkeypatch
+):
+    """A failed registration refreshes the session, at most once per PUSH_REFRESH_INTERVAL."""
+    base = "https://apiieu.hik-connect.com"
+    system_info = {
+        "meta": {"code": 200},
+        "systemConfigInfo": {"pushDasDomain": "lbs.x", "pushDasPort": 8666},
+    }
+    now = [1000.0]
+    monkeypatch.setattr("hikconnect.api.time.monotonic", lambda: now[0])
+    with aioresponses() as mock:
+        mock_login_v6(mock, valid_login_response)
+        mock.put(
+            f"{base}/v3/apigateway/login", payload=refresh_login_response, repeat=True
+        )
+        mock.put(f"{base}/v3/push/token", payload={"meta": {"code": 404}}, repeat=True)
+        mock.get(
+            f"{base}/v3/configurations/system/info", payload=system_info, repeat=True
+        )
+        await api.login("username", "password")
+        push = api.push(lambda m: None)
+        await push.credentials()
+        await push.credentials()
+        now[0] += PUSH_REFRESH_INTERVAL
+        await push.credentials()
+        requests = mock.requests or {}
+        refreshes = requests[("PUT", yarl.URL(f"{base}/v3/apigateway/login"))]
+        registrations = requests[("PUT", yarl.URL(f"{base}/v3/push/token"))]
+    assert len(refreshes) == 2
+    assert len(registrations) == 5
 
 
 async def test_push_credentials_refresh_after_login_v2(
