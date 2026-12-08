@@ -36,7 +36,7 @@ async def test_log_hides_user_id(caplog):
     caplog.set_level(logging.DEBUG)
     with pytest.raises(OSError):
         await push.Push(credentials, lambda m: None)._connect_once()
-    assert "MOBILE:HikConnect2022:***:code" in caplog.text
+    assert "MOBILE:HikConnect2022:***ser:code" in caplog.text
     assert "secret-user" not in caplog.text
 
 

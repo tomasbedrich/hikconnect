@@ -23,6 +23,31 @@ def test_redact():
     }
 
 
+def test_redact_device_secrets_and_public_ips():
+    devices = {
+        "loginTerminalStatus": {"signId": "0123456789abcdef"},
+        "loginUser": {"customno": "c", "location": "l"},
+        "statusInfos": {"x": {"encryptPwd": "p", "optionals": {"authCode": "a"}}},
+        "connectionInfos": {"x": {"localIp": "192.168.0.2", "netIp": "8.8.4.4"}},
+        "wifiInfos": {"x": {"address": "8.8.8.8", "mask": "255.255.255.0"}},
+        "stun1Addr": "8.8.4.4",
+        "vtmAddr": "8.8.4.4:554",
+        "version": "V5.7.15 build 230515",
+    }
+    assert redact.redact(devices) == {
+        "loginTerminalStatus": {"signId": "***def"},
+        "loginUser": {"customno": "***", "location": "***"},
+        "statusInfos": {"x": {"encryptPwd": "***", "optionals": {"authCode": "***"}}},
+        "connectionInfos": {"x": {"localIp": "192.168.0.2", "netIp": "***.4"}},
+        "wifiInfos": {"x": {"address": "***.8", "mask": "255.255.255.0"}},
+        "stun1Addr": "***.4",
+        "vtmAddr": "***.4:554",
+        "version": "V5.7.15 build 230515",
+    }
+    assert redact.redact('{"sessionId":"0123456789"}') == '{"sessionId":"***789"}'
+    assert redact.redact("<ip>8.8.8.8</ip>") == "<ip>***.8</ip>"
+
+
 def test_mask_serial():
     assert redact.mask_serial("D12345678") == "***678"
     assert redact.mask_serial("ab") == "***"

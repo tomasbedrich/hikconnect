@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from hikconnect.exceptions import PushError
-from hikconnect.redact import redact, redact_error
+from hikconnect.redact import mask_serial, redact, redact_error
 
 log = logging.getLogger(__name__)
 
@@ -342,7 +342,11 @@ class Push:  # pylint: disable=too-many-instance-attributes,too-few-public-metho
             "Connecting to push LBS %s:%s as '%s'",
             host,
             port,
-            re.sub(r"^(MOBILE:[^:]*:)[^:]+", r"\1***", subserial.decode()),
+            re.sub(
+                r"^(MOBILE:[^:]*:)([^:]+)",
+                lambda m: m[1] + mask_serial(m[2]),
+                subserial.decode(),
+            ),
         )
         async with asyncio.timeout(CONNECT_TIMEOUT):
             reader, writer = await asyncio.open_connection(host, port)
