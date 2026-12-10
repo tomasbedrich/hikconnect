@@ -4,7 +4,7 @@ name = "hikconnect"
 version = "0.0.0"  # placeholder - the real version is derived from the git tag, see [tool.poetry-dynamic-versioning]
 description = "Communicate with Hikvision smart doorbells via Hik-Connect cloud."
 
-license = "MIT"
+license = "AGPL-3.0-only"
 
 authors = ["Tomas Bedrich <ja@tbedrich.cz>"]
 
