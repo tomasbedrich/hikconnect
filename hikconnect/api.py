@@ -343,8 +343,8 @@ class HikConnect:
 
     async def get_devices(self):
         """Get info about devices associated with currently logged user."""
-        limit, offset, has_next_page = 50, 0, True
-        while has_next_page:
+        limit, offset = 50, 0
+        while offset is not None:
             async with self.client.get(
                 f"{self.BASE_URL}/v3/userdevices/v1/devices/pagelist?groupId=-1&limit={limit}&offset={offset}&filter=TIME_PLAN,CONNECTION,SWITCH,STATUS,STATUS_EXT,WIFI,NODISTURB,P2P,KMS,HIDDNS"
             ) as res:
@@ -353,8 +353,20 @@ class HikConnect:
             log.info("Received device list")
             for device in res_json["deviceInfos"]:
                 yield self._parse_device(device, res_json)
-            offset += limit
-            has_next_page = res_json["page"]["hasNext"]
+            offset = self._next_offset(offset, res_json)
+
+    @staticmethod
+    def _next_offset(offset, res_json):
+        """Offset of the next device list page, or None after the last page.
+
+        The server sends at most 8 devices a page whatever `limit` asks for, and `offset`
+        counts devices, so step by the devices that came back. An empty page ends the list
+        even when `hasNext` says otherwise, so a bad reply cannot loop forever.
+        """
+        count = len(res_json.get("deviceInfos") or [])
+        if not count or not (res_json.get("page") or {}).get("hasNext"):
+            return None
+        return offset + count
 
     @classmethod
     def _parse_device(cls, device, res_json):
@@ -1244,8 +1256,8 @@ class HikConnect:
             tts = (res_json.get("TTS") or res_json.get("ttsInfos") or {}).get(
                 device_serial
             )
-            offset += limit
-            if tts or not (res_json.get("page") or {}).get("hasNext"):
+            offset = self._next_offset(offset, res_json)
+            if tts or offset is None:
                 break
         if not tts or not tts.get("domain") or not tts.get("port"):
             raise StreamError(
@@ -1266,8 +1278,8 @@ class HikConnect:
             vtm = (res_json.get("VTM") or {}).get(device_serial)
             tts = res_json.get("TTS") or res_json.get("ttsInfos") or {}
             public_key = (tts.get(device_serial) or {}).get("publicKey") or {}
-            offset += limit
-            if not (res_json.get("page") or {}).get("hasNext"):
+            offset = self._next_offset(offset, res_json)
+            if offset is None:
                 break
 
         if not vtm:
