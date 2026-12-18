@@ -363,7 +363,7 @@ class HikConnect:
         status = (res_json.get("statusInfos") or {}).get(serial) or {}
         wifi = (res_json.get("wifiInfos") or {}).get(serial) or {}
 
-        is_online = cls._parse_is_online(status)
+        is_online = cls._parse_is_online(device)
         local_ip = cls._clean_ip(conn.get("localIp")) or cls._clean_ip(
             wifi.get("address")
         )
@@ -402,8 +402,9 @@ class HikConnect:
         return value
 
     @staticmethod
-    def _parse_is_online(status):
-        code = status.get("globalStatus")
+    def _parse_is_online(device):
+        # statusInfos.globalStatus is the defence (arming) state, not connectivity
+        code = device.get("status")
         return (code == 1) if code is not None else None
 
     @staticmethod

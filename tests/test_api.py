@@ -509,13 +509,14 @@ async def test_get_devices(api, get_devices_response):
         # device without connectionInfos/statusInfos/wifiInfos entry
         assert devices[1]["local_ip"] is None
         assert devices[1]["wan_ip"] is None
-        assert devices[1]["is_online"] is None
+        assert devices[1]["is_online"] is True
         assert devices[1]["wifi_signal"] is None
         assert devices[1]["update_available"] is None
 
 
-def _base_device(serial, name):
+def _base_device(serial, name, status=None):
     return {
+        **({"status": status} if status is not None else {}),
         "name": name,
         "deviceSerial": serial,
         "fullSerial": f"DS-KH6210-L{serial}",
@@ -539,11 +540,11 @@ URL = "https://api.hik-connect.com/v3/userdevices/v1/devices/pagelist?groupId=-1
 
 
 async def test_get_devices_offline_wipes_ip_and_signal(api):
-    """IP and WiFi signal must be None when device is offline (globalStatus != 1)."""
+    """IP and WiFi signal must be None when device is offline (status != 1)."""
     payload = _base_response(
-        devices=[_base_device("D11111111", "offline device")],
+        devices=[_base_device("D11111111", "offline device", status=0)],
         connection_infos={"D11111111": {"localIp": "10.0.0.5", "netIp": "1.2.3.4"}},
-        status_infos={"D11111111": {"globalStatus": 0, "upgradeAvailable": 0}},
+        status_infos={"D11111111": {"globalStatus": 1, "upgradeAvailable": 0}},
         wifi_infos={"D11111111": {"signal": 80, "address": "10.0.0.5"}},
     )
     with aioresponses() as mock:
@@ -556,10 +557,27 @@ async def test_get_devices_offline_wipes_ip_and_signal(api):
     assert devices[0]["update_available"] is False
 
 
+async def test_get_devices_online_ignores_global_status(api):
+    """Online state comes from deviceInfos.status; globalStatus is the arming state."""
+    payload = _base_response(
+        devices=[_base_device("D55555555", "disarmed device", status=1)],
+        connection_infos={"D55555555": {"localIp": "10.0.0.6", "netIp": "1.2.3.5"}},
+        status_infos={"D55555555": {"globalStatus": 0, "upgradeAvailable": 0}},
+        wifi_infos={"D55555555": {"signal": 70}},
+    )
+    with aioresponses() as mock:
+        mock.get(URL, payload=payload)
+        devices = [d async for d in api.get_devices()]
+    assert devices[0]["is_online"] is True
+    assert devices[0]["local_ip"] == "10.0.0.6"
+    assert devices[0]["wan_ip"] == "1.2.3.5"
+    assert devices[0]["wifi_signal"] == 70
+
+
 async def test_get_devices_local_ip_fallback_to_wifi_address(api):
     """local_ip falls back to wifiInfos.address when localIp is 0.0.0.0."""
     payload = _base_response(
-        devices=[_base_device("D22222222", "wifi device")],
+        devices=[_base_device("D22222222", "wifi device", status=1)],
         connection_infos={"D22222222": {"localIp": "0.0.0.0", "netIp": "5.5.5.5"}},
         status_infos={"D22222222": {"globalStatus": 1, "upgradeAvailable": 0}},
         wifi_infos={"D22222222": {"signal": 60, "address": "192.168.1.50"}},
