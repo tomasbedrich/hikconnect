@@ -8,7 +8,7 @@ import socket
 import time
 import uuid
 from base64 import b64decode, b64encode, urlsafe_b64decode
-from contextlib import aclosing, asynccontextmanager, contextmanager
+from contextlib import aclosing, asynccontextmanager
 from functools import partial
 from typing import Any, AsyncIterator, Callable
 from xml.etree import ElementTree
@@ -75,18 +75,6 @@ class _HikConnectClient(ClientSession):
     def set_session_id(self, session_id):
         self.headers.update({"sessionId": session_id})
 
-    @contextmanager
-    def without_session_id(self):
-        if "sessionId" not in self.headers:
-            yield self
-            return
-
-        session_id = self.headers.pop("sessionId")
-        try:
-            yield self
-        finally:
-            self.headers["sessionId"] = session_id
-
 
 class HikConnect:
     # pylint: disable=too-many-public-methods,too-many-instance-attributes
@@ -133,6 +121,8 @@ class HikConnect:
         self._encrypt_pwds: dict[str, str] = {}
         self._code_mismatch_warned: set[str] = set()
         self.client = _HikConnectClient()
+        # no default headers, for requests that must go without the session of `client`:
+        # removing it from `client` would strip it from every request sent meanwhile (issue #93)
         self._call_status_client = ClientSession(raise_for_status=True)
 
     async def login(
@@ -309,11 +299,12 @@ class HikConnect:
             "cuName": _HikConnectClient.TERMINAL_NAME,
             **PUSH_REGISTRATION,
         }
-        with self.client.without_session_id() as client:
-            async with client.put(
-                f"{self.BASE_URL}/v3/apigateway/login", data=data
-            ) as res:
-                res_json = await res.json()
+        async with self._call_status_client.put(
+            f"{self.BASE_URL}/v3/apigateway/login",
+            data=data,
+            headers=self._headers_without_session(),
+        ) as res:
+            res_json = await res.json()
         log.debug("Got refresh login response '%s'", redact(res_json))
 
         try:
@@ -329,6 +320,10 @@ class HikConnect:
         self._push_registered = True
 
         log.info("Login refreshed successfuly")
+
+    def _headers_without_session(self) -> dict[str, str]:
+        """The headers of `client` without the session, for `_call_status_client`."""
+        return {k: v for k, v in self.client.headers.items() if k != "sessionId"}
 
     def _handle_login_response(self, session_id, refresh_session_id):
         self.client.set_session_id(session_id)
@@ -1082,9 +1077,10 @@ class HikConnect:
             raise SnapshotError(f"Unexpected capture response: {redact(res_json)!r}")
 
         # picUrl points to a storage server, do not leak the session there
-        with self.client.without_session_id():
-            async with self.client.get(pic_url) as res:
-                image = await res.read()
+        async with self._call_status_client.get(
+            pic_url, headers=self._headers_without_session()
+        ) as res:
+            image = await res.read()
         log.info(
             "Got snapshot of device '%s' channel '%d' (%d bytes)",
             mask_serial(device_serial),
