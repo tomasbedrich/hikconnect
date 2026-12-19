@@ -617,6 +617,50 @@ async def test_get_devices_missing_info_dicts(api):
     assert devices[0]["update_available"] is None
 
 
+VERIFICATION_CODE = "ABCDEF"
+# md5(md5("ABCDEF").hexdigest()).hexdigest(), upper-case like the cloud may return it
+ENCRYPT_PWD = "AA37AD52A5A65DF39791A95818FB3298"
+
+
+@pytest.mark.parametrize(
+    "encrypt_pwd, mismatch",
+    [(ENCRYPT_PWD, False), ("0" * 32, True), (None, False)],
+)
+async def test_verification_code_check(api, caplog, encrypt_pwd, mismatch):
+    """The code is compared with the encryptPwd like the app does, mismatch warns once."""
+    caplog.set_level(logging.DEBUG, logger="hikconnect.api")
+    status = {"isEncrypt": 1, **({"encryptPwd": encrypt_pwd} if encrypt_pwd else {})}
+    payload = _base_response(
+        devices=[_base_device("D66666666", "encrypted device", status=1)],
+        status_infos={"D66666666": status},
+    )
+    with aioresponses() as mock:
+        mock.get(URL, payload=payload)
+        devices = [d async for d in api.get_devices()]
+    assert devices[0]["is_encrypted"] is True
+    caplog.clear()
+
+    for _ in range(2):
+        api._check_verification_code(  # pylint: disable=protected-access
+            "D66666666", VERIFICATION_CODE
+        )
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    matches = [r for r in caplog.records if "matches the device" in r.getMessage()]
+    if encrypt_pwd is None:
+        assert not caplog.records
+        return
+    assert [r.getMessage() for r in matches] == [
+        f"Verification code matches the device: {not mismatch}"
+    ] * 2
+    assert [r.getMessage() for r in warnings] == (
+        ["Verification code does not match the device '***666'"] if mismatch else []
+    )
+    assert VERIFICATION_CODE not in caplog.text
+    assert encrypt_pwd not in caplog.text
+    assert "D66666666" not in caplog.text
+
+
 async def test_get_devices_pagination(api):
     """Devices spanning two pages are all returned."""
     url_page2 = "https://api.hik-connect.com/v3/userdevices/v1/devices/pagelist?groupId=-1&limit=50&offset=50&filter=TIME_PLAN,CONNECTION,SWITCH,STATUS,STATUS_EXT,WIFI,NODISTURB,P2P,KMS,HIDDNS"

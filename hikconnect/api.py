@@ -130,6 +130,8 @@ class HikConnect:
         self.login_valid_until = None
         self._push_registered = False
         self._push_refreshed_at = -float(PUSH_REFRESH_INTERVAL)
+        self._encrypt_pwds: dict[str, str] = {}
+        self._code_mismatch_warned: set[str] = set()
         self.client = _HikConnectClient()
         self._call_status_client = ClientSession(raise_for_status=True)
 
@@ -352,7 +354,11 @@ class HikConnect:
             log.debug("Got device list response '%s'", redact(res_json))
             log.info("Received device list")
             for device in res_json["deviceInfos"]:
-                yield self._parse_device(device, res_json)
+                parsed = self._parse_device(device, res_json)
+                status = (res_json.get("statusInfos") or {}).get(parsed["serial"]) or {}
+                if parsed["is_encrypted"] and status.get("encryptPwd"):
+                    self._encrypt_pwds[parsed["serial"]] = status["encryptPwd"]
+                yield parsed
             offset += limit
             has_next_page = res_json["page"]["hasNext"]
 
@@ -1140,6 +1146,7 @@ class HikConnect:
         Raises:
             StreamError: if the stream cannot be opened in several consecutive attempts.
         """
+        self._check_verification_code(device_serial, verification_code)
         get_target = partial(
             self._get_stream_target, device_serial, channel, main_stream
         )
@@ -1147,6 +1154,23 @@ class HikConnect:
         async with aclosing(stream.live(get_target, name, verification_code)) as frames:
             async for frame in frames:
                 yield frame
+
+    def _check_verification_code(
+        self, device_serial: str, verification_code: str | None
+    ):
+        # the app plays only if md5(md5(code)) is the encryptPwd of the device (ias.java)
+        encrypt_pwd = self._encrypt_pwds.get(device_serial)
+        if not verification_code or not encrypt_pwd:
+            return
+        md5 = hashlib.md5(verification_code.encode("utf-8")).hexdigest()
+        matches = hashlib.md5(md5.encode()).hexdigest() == encrypt_pwd.lower()
+        log.debug("Verification code matches the device: %s", matches)
+        if not matches and device_serial not in self._code_mismatch_warned:
+            self._code_mismatch_warned.add(device_serial)
+            log.warning(
+                "Verification code does not match the device '%s'",
+                mask_serial(device_serial),
+            )
 
     async def _get_stream_target(
         self, device_serial: str, channel: int, main_stream: bool
