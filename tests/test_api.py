@@ -1,4 +1,5 @@
 # pylint: disable=too-many-lines
+import asyncio
 import json
 import logging
 import re
@@ -331,6 +332,7 @@ class TestLogin:
             )
             assert api.login_valid_until is None
             assert api.is_refresh_login_needed()
+            api.client.set_session_id("old-session")
             api._refresh_session_id = (  # pylint: disable=protected-access
                 "dummy_refresh_id"
             )
@@ -347,6 +349,13 @@ class TestLogin:
             "pushRegisterJson": '[{"channel":99}]',
             "pushExtJson": '{"language":"default"}',
         }
+        # the refresh goes without the session, the other headers as before
+        assert "sessionId" not in request.kwargs["headers"]
+        assert request.kwargs["headers"]["clientType"] == "55"
+        assert (
+            api.client.headers["sessionId"]
+            == refresh_login_response["sessionInfo"]["sessionId"]
+        )
 
 
 @pytest.fixture
@@ -1537,17 +1546,18 @@ def _capture_response(pic_url=PIC_URL):
 class TestSnapshot:
     async def test_plain(self, api):
         api.client.set_session_id("secret-session")
+        captured: dict[str, Any] = {}
         with aioresponses() as mock:
             mock.put(CAPTURE_URL.format(0), payload=_capture_response())
             mock.get(
                 PIC_URL,
                 body=JPEG,
-                # session must not leak to the storage server
-                callback=lambda url, **kwargs: (
-                    None if "sessionId" not in api.client.headers else pytest.fail()
-                ),
+                callback=lambda url, **kwargs: captured.update(kwargs),
             )
             assert await api.get_snapshot(DEVICE_SERIAL, 1) == JPEG
+        # session must not leak to the storage server, the other headers go as before
+        assert "sessionId" not in captured["headers"]
+        assert captured["headers"]["clientType"] == "55"
         assert api.client.headers["sessionId"] == "secret-session"
 
     async def test_encrypted(self, api):
@@ -1578,6 +1588,63 @@ class TestSnapshot:
             )
             with pytest.raises(SnapshotError, match="Unexpected capture response"):
                 await api.get_snapshot(DEVICE_SERIAL, 1)
+
+
+async def _headers_of_request_sent_during(
+    api, mock, operation, method, url, **response
+):  # pylint: disable=too-many-arguments
+    """Headers of an answer sent while `operation` waits for its `method` request to `url`."""
+    pending, release = asyncio.Event(), asyncio.Event()
+    captured: dict[str, Any] = {}
+
+    async def _hold(_url, **_kwargs):
+        pending.set()
+        await release.wait()
+
+    getattr(mock, method)(url, callback=_hold, **response)
+    mock.put(
+        f"{BASE_URL}/v3/devconfig/v1/call/{DEVICE_SERIAL}/operation?cmdId=2&handler=",
+        payload={"data": '{"rc": 1}', "meta": {"code": 200}},
+        callback=lambda _url, **kwargs: captured.update(kwargs),
+    )
+    task = asyncio.create_task(operation())
+    await asyncio.wait_for(pending.wait(), 1)
+    await api.answer_call(DEVICE_SERIAL)
+    release.set()
+    await task
+    return captured["headers"]
+
+
+async def test_request_during_snapshot_download_keeps_session(api):
+    """Issue #93: the download of picUrl took the session from requests sent meanwhile."""
+    api.client.set_session_id("secret-session")
+    with aioresponses() as mock:
+        mock.put(CAPTURE_URL.format(0), payload=_capture_response())
+        headers = await _headers_of_request_sent_during(
+            api,
+            mock,
+            lambda: api.get_snapshot(DEVICE_SERIAL, 1),
+            "get",
+            PIC_URL,
+            body=JPEG,
+        )
+    assert headers["sessionId"] == "secret-session"
+
+
+async def test_request_during_refresh_login_keeps_session(api, refresh_login_response):
+    """Issue #93: the session refresh took the session from requests sent meanwhile."""
+    api.client.set_session_id("secret-session")
+    api._refresh_session_id = "refresh-id"  # pylint: disable=protected-access
+    with aioresponses() as mock:
+        headers = await _headers_of_request_sent_during(
+            api,
+            mock,
+            api.refresh_login,
+            "put",
+            f"{BASE_URL}/v3/apigateway/login",
+            payload=refresh_login_response,
+        )
+    assert headers["sessionId"] == "secret-session"
 
 
 async def test_answer_call_sends_username_as_handler(api, valid_login_response):
