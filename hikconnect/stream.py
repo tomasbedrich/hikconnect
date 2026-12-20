@@ -677,7 +677,7 @@ class _RtpDepay:
             self._au += START_CODE + payload
 
 
-class _PsDemux:
+class _PsDemux:  # pylint: disable=too-many-instance-attributes
     """MPEG program stream to access units, one per pack."""
 
     def __init__(self):
@@ -685,7 +685,10 @@ class _PsDemux:
         self._es = bytearray()
         self._pts: int | None = None
         self._codec: str | None = None
-        self.enc_type = 0
+        self.enc_type: int | None = None  # from the descriptor, None if there is none
+        self._scrambling = 0
+        self.unit_scrambling = 0  # of the access unit being yielded
+        self.scrambling = Counter[int]()
 
     def feed(self, data: bytes) -> Iterator[_Unit]:
         self._buf += data
@@ -721,6 +724,8 @@ class _PsDemux:
                         | body[6] << 7
                         | body[7] >> 1
                     )
+                # the player takes the encryption type from PES_scrambling_control
+                self._scrambling = max(self._scrambling, body[0] >> 4 & 3)
                 self._es += body[3 + body[2] :]
                 if len(self._es) > MAX_UNIT_SIZE:
                     raise ValueError("Access unit is too big")
@@ -728,24 +733,38 @@ class _PsDemux:
         del buf[:pos]
 
     def _parse_map(self, body: bytes):
-        i = body.find(b"\x80\x06\x00\x01")
-        enc_type = _encrypt_type(body[i : i + 8]) if i >= 0 else 0
-        codec = self._codec
-        pos = 6 + int.from_bytes(body[2:4], "big")
+        enc_type, codec, found = None, self._codec, False
+        info_end = 4 + int.from_bytes(body[2:4], "big")
+        loops = [(4, info_end)]
+        pos = info_end + 2
         while pos + 4 <= len(body) - 4:
-            if body[pos] in PS_CODECS:
-                codec = PS_CODECS[body[pos]]
-                break
-            pos += 4 + int.from_bytes(body[pos + 2 : pos + 4], "big")
+            if body[pos] in PS_CODECS and not found:
+                codec, found = PS_CODECS[body[pos]], True
+            end = pos + 4 + int.from_bytes(body[pos + 2 : pos + 4], "big")
+            loops.append((pos + 4, end))
+            pos = end
+        for start, end in loops:
+            # the player reads the Hik descriptor (tag 0x80) in both the program and ES loops
+            i, end = start, min(end, len(body))
+            while i + 2 <= end:
+                if body[i] == 0x80 and body[i + 1] >= 6:
+                    enc_type = _encrypt_type(body[i : i + 2 + body[i + 1]])
+                i += 2 + body[i + 1]
         if (codec, enc_type) != (self._codec, self.enc_type):
-            log.info("Stream codec: %s, device encryption type: %#x", codec, enc_type)
+            log.info(
+                "Stream codec: %s, device encryption type: %s",
+                codec,
+                "none" if enc_type is None else f"{enc_type:#x}",
+            )
         self._codec, self.enc_type = codec, enc_type
 
     def _flush(self) -> Iterator[_Unit]:
         es, pts = bytes(self._es), self._pts
+        self.unit_scrambling, self._scrambling = self._scrambling, 0
         self._es.clear()
         self._pts = None
         if es and self._codec:
+            self.scrambling[self.unit_scrambling] += 1
             yield self._codec, pts, es
 
 
@@ -801,9 +820,10 @@ class _Demuxer:  # pylint: disable=too-many-instance-attributes
         self._seq: int | None = None
         self.joiner = _Joiner()
         self.rtp = _RtpDepay(codec, key)
-        self._ps = _PsDemux()
+        self.ps = _PsDemux()
         self._key = key
         self._enc_type = 0
+        self.ps_encrypted = 0
         self._warned = False
 
     def feed(self, packet: bytes, chunked: bool = False) -> Iterator[_Unit]:
@@ -823,7 +843,7 @@ class _Demuxer:  # pylint: disable=too-many-instance-attributes
                 )
         if self._container == "ps":
             # a byte stream, the chunks need no joining
-            yield from self._decrypted(self._ps.feed(packet))
+            yield from self._decrypted(self.ps.feed(packet))
         elif self._container == "rtp":
             packets = self.joiner.feed(packet) if chunked else (packet,)
             for rtp in packets:
@@ -866,7 +886,7 @@ class _Demuxer:  # pylint: disable=too-many-instance-attributes
         if self._rtp_carries_ps is None:
             self._rtp_carries_ps = payload[:4] == PS_PACK
         if self._rtp_carries_ps:
-            yield from self._decrypted(self._ps.feed(payload))
+            yield from self._decrypted(self.ps.feed(payload))
         else:
             ts = int.from_bytes(packet[4:8], "big")
             yield from self.rtp.feed(ts, payload, enc_type)
@@ -879,12 +899,19 @@ class _Demuxer:  # pylint: disable=too-many-instance-attributes
             )
 
     def _decrypted(self, units: Iterator[_Unit]) -> Iterator[_Unit]:
-        """Decrypt PS units with the encryption type of the stream, read after each unit."""
+        """
+        Decrypt PS units. A unit is encrypted if its PES packets are scrambled, the descriptor
+        only refines the type (mpeg2_parse_es_packet, mpeg2_parse_hik_encrypt_descriptor).
+        """
         for codec, pts, es in units:
-            if self._ps.enc_type:
+            enc_type = self.ps.unit_scrambling
+            if enc_type and self.ps.enc_type is not None:
+                enc_type = self.ps.enc_type
+            if enc_type:
+                self.ps_encrypted += 1
                 self._warn()
-            if self._ps.enc_type and self._key:
-                es = _decrypt(es, codec == "h265", self._ps.enc_type, self._key)
+            if enc_type and self._key:
+                es = _decrypt(es, codec == "h265", enc_type, self._key)
             yield codec, pts, es
 
 
@@ -992,7 +1019,7 @@ async def _session(  # pylint: disable=too-many-locals
                             len(unit[2]),
                             _nal_types(unit[2], unit[0]),
                             first_slice_valid,
-                            demuxer.rtp.encrypted,
+                            demuxer.rtp.encrypted + demuxer.ps_encrypted,
                         )
                     yield unit
                     # the consumer may have been slow
@@ -1023,8 +1050,11 @@ async def _session(  # pylint: disable=too-many-locals
             demuxer.seq_gaps,
             demuxer.joiner.joined,
             demuxer.joiner.orphans,
-            demuxer.rtp.encrypted,
+            demuxer.rtp.encrypted + demuxer.ps_encrypted,
             dict(first_slices),
+        )
+        log.debug(
+            "PS PES scrambling control of access units %s", dict(demuxer.ps.scrambling)
         )
         keepalive.cancel()
         with suppress(Exception):

@@ -81,7 +81,7 @@ def pes_pts(pts):
     )
 
 
-def ps_stream(units, descriptor=b""):
+def ps_stream(units, descriptor=b"", scrambling=0):
     """One pack per access unit, 3600 ticks apart, split into chunks like a TCP stream."""
     pack = b"\x00\x00\x01\xba" + bytes(10)
     psm = b"\xe0\xff" + struct.pack(">H", len(descriptor)) + descriptor
@@ -90,8 +90,11 @@ def ps_stream(units, descriptor=b""):
     for n, unit in enumerate(units):
         res += pack + b"\x00\x00\x01\xbc" + struct.pack(">H", len(psm)) + psm
         for i in range(0, len(unit), 1000):
+            flags = bytes([0x80 | scrambling << 4])
             header = (
-                b"\x80\x00\x00" if i else b"\x80\x80\x05" + pes_pts(5000 + 3600 * n)
+                flags + b"\x00\x00"
+                if i
+                else flags + b"\x80\x05" + pes_pts(5000 + 3600 * n)
             )
             body = header + unit[i : i + 1000]
             res += b"\x00\x00\x01\xe0" + struct.pack(">H", len(body)) + body
@@ -404,7 +407,7 @@ async def test_ps_encrypted(monkeypatch, caplog, code):
         stream, "MAX_SKIPPED_FRAMES", 0
     )  # undecrypted, no keyframe is seen
     encrypted = [SC + SPS_ENCRYPTED + SC + IDR_ENCRYPTED] * 2
-    packets = ps_stream(encrypted, bytes.fromhex("8006000101100001"))
+    packets = ps_stream(encrypted, bytes.fromhex("8006000101100001"), scrambling=1)
     async with FakeCloud(packets, PS_HEAD) as cloud:
         frames = await collect(live(cloud, code=code), 2)
     if code:
@@ -414,6 +417,49 @@ async def test_ps_encrypted(monkeypatch, caplog, code):
     else:
         assert [f.data for f in frames] == encrypted
         assert caplog.text.count("Video is encrypted by the device") == 1
+
+
+def ecb_encrypted(nal, key_length):
+    """Whole blocks of a NAL unit encrypted like device encryption types 2 and 3."""
+    key = CODE.encode().ljust(32, b"\0")[:key_length]
+    size = len(nal) // 16 * 16
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return encryptor.update(nal[:size]) + nal[size:]
+
+
+def descriptor(mode):
+    return bytes.fromhex(f"80060001 01{mode:x}00001")
+
+
+@pytest.mark.parametrize(
+    "scrambling, desc, encrypted",
+    [
+        (1, b"", [SC + SPS_ENCRYPTED + SC + IDR_ENCRYPTED]),
+        (2, b"", [SC + ecb_encrypted(SPS, 16) + SC + ecb_encrypted(IDR, 16)]),
+        (3, b"", [SC + ecb_encrypted(SPS, 32) + SC + ecb_encrypted(IDR, 32)]),
+        # the descriptor refines the type of a scrambled stream
+        (1, descriptor(2), [SC + ecb_encrypted(SPS, 16) + SC + ecb_encrypted(IDR, 16)]),
+        (3, descriptor(1), [SC + SPS_ENCRYPTED + SC + IDR_ENCRYPTED]),
+    ],
+)
+async def test_ps_scrambling(caplog, scrambling, desc, encrypted):
+    caplog.set_level(logging.DEBUG)
+    packets = ps_stream(encrypted * 2, desc, scrambling)
+    async with FakeCloud(packets, PS_HEAD) as cloud:
+        frames = await collect(live(cloud, code=CODE), 2)
+    assert [(f.data, f.keyframe) for f in frames] == [(SC + SPS + SC + IDR, True)] * 2
+    assert "encrypted access units 2" in caplog.text
+    assert f"scrambling control of access units {{{scrambling}: " in caplog.text
+
+
+@pytest.mark.parametrize("desc", [b"", descriptor(1)])
+async def test_ps_not_scrambled(caplog, desc):
+    # the descriptor alone does not mean the stream is encrypted
+    plain = [SC + SPS + SC + IDR] * 2
+    async with FakeCloud(ps_stream(plain, desc), PS_HEAD) as cloud:
+        frames = await collect(live(cloud, code=CODE), 2)
+    assert [f.data for f in frames] == plain
+    assert "Video is encrypted by the device" not in caplog.text
 
 
 @pytest.mark.parametrize("code", [CODE, None])
