@@ -50,6 +50,7 @@ BACKOFF = 1
 
 # number of first access units described in debug logs
 DEBUG_UNITS = 10
+DEBUG_ENCRYPTED_UNITS = 3
 MSG_STOP_REQ = 0x130
 MSG_KEEPALIVE_REQ = 0x132
 MSG_KEEPALIVE_RSP = 0x133
@@ -552,6 +553,22 @@ def _decrypt(au: bytes, hevc: bool, enc_type: int, key: bytes) -> bytes:
     return bytes(buf)
 
 
+def _decrypt_variants(au: bytes, hevc: bool, enc_type: int, key: bytes) -> dict:
+    """Candidates of a wrongly signalled encryption, to see which one gives valid NAL units."""
+    shifted = bytearray(au)
+    for start, end in _nal_spans(au):
+        start += 3 if hevc else 1  # the NAL unit header in clear
+        if start + 16 <= end:
+            _decrypt_blocks(shifted, start, end - start, enc_type, key)
+    return {
+        "current": _decrypt(au, hevc, enc_type, key),
+        "offset +1": bytes(shifted),
+        "type 1": _decrypt(au, hevc, 1, key),
+        "type 3": _decrypt(au, hevc, 3, key),
+        "none": au,
+    }
+
+
 # --------------------------------------------------------------------------- demux
 
 
@@ -573,6 +590,17 @@ def _first_slice_valid(au: bytes, codec: str) -> bool | None:
             return bool(au[pos + 5 if hevc else pos + 4] & 0x80)
         pos = au.find(b"\x00\x00\x01", pos + 3)
     return None
+
+
+def _valid_nal_units(au: bytes, codec: str) -> bool:
+    """Only parameter sets and slices, the first slice starts a picture."""
+    allowed = {32, 33, 34, 19, 20, 1} if codec == "h265" else {7, 8, 5, 1}
+    types = _nal_types(au, codec)
+    return (
+        bool(types)
+        and set(types) <= allowed
+        and _first_slice_valid(au, codec) is not False
+    )
 
 
 def _is_keyframe(au: bytes, codec: str) -> bool:
@@ -642,6 +670,10 @@ class _RtpDepay:
             if self._enc_type:
                 self.encrypted += 1
             if self._enc_type and self._key:
+                if self.encrypted <= DEBUG_ENCRYPTED_UNITS and log.isEnabledFor(
+                    logging.DEBUG
+                ):
+                    self._log_variants(au)
                 au = _decrypt(au, self._codec == "h265", self._enc_type, self._key)
             yield self._codec, self._timestamp, au
             self._au.clear()
@@ -649,6 +681,19 @@ class _RtpDepay:
         self._depay(payload, self._codec == "h265")
         if len(self._au) > MAX_UNIT_SIZE:
             raise ValueError("Access unit is too big")
+
+    def _log_variants(self, au: bytes):
+        variants = _decrypt_variants(
+            au, self._codec == "h265", self._enc_type, self._key or b""
+        )
+        log.debug(
+            "Encrypted access unit %d: NAL types %s, device encryption type %#x, "
+            "valid after decryption variants %s",
+            self.encrypted,
+            _nal_types(au, self._codec or ""),
+            self._enc_type,
+            {k: _valid_nal_units(v, self._codec or "") for k, v in variants.items()},
+        )
 
     def _depay(self, payload: bytes, hevc: bool):
         header_size = 2 if hevc else 1

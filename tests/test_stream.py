@@ -655,6 +655,33 @@ def test_depay_decrypts_by_last_packet():
     assert depay.encrypted == 1
 
 
+def test_depay_logs_decryption_variants(caplog):
+    # the NAL unit header is in clear and the rest is AES-128 encrypted, signalled as type 2
+    caplog.set_level(logging.DEBUG)
+    key = CODE.encode().ljust(32, b"\0")
+
+    def encrypt(nal):
+        size = (len(nal) - 1) // 16 * 16
+        encryptor = Cipher(algorithms.AES(key[:16]), modes.ECB()).encryptor()
+        return nal[:1] + encryptor.update(nal[1 : 1 + size]) + nal[1 + size :]
+
+    depay = stream._RtpDepay("h264", key)
+    units: list[stream._Unit] = []
+    for timestamp in range(5):
+        for nal in (SPS, IDR):
+            units += depay.feed(timestamp, encrypt(nal), 2)
+    assert len(units) == 4
+    lines = [r.message for r in caplog.records if "valid after" in r.message]
+    assert len(lines) == stream.DEBUG_ENCRYPTED_UNITS
+    assert lines[0] == (
+        "Encrypted access unit 1: NAL types [7, 5], device encryption type 0x2, valid after "
+        "decryption variants {'current': False, 'offset +1': True, 'type 1': False, "
+        "'type 3': False, 'none': False}"
+    )
+    # nothing but names, types and booleans is logged
+    assert CODE not in caplog.text
+
+
 def test_endless_access_unit_is_an_error(monkeypatch):
     monkeypatch.setattr(stream, "MAX_UNIT_SIZE", 3000)
     depay = stream._RtpDepay("h264")
