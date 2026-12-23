@@ -678,7 +678,7 @@ class _RtpDepay:
             yield self._codec, self._timestamp, au
             self._au.clear()
         self._timestamp, self._enc_type = timestamp, enc_type
-        self._depay(payload, self._codec == "h265")
+        self._depay(payload, self._codec == "h265", bool(enc_type))
         if len(self._au) > MAX_UNIT_SIZE:
             raise ValueError("Access unit is too big")
 
@@ -695,7 +695,13 @@ class _RtpDepay:
             {k: _valid_nal_units(v, self._codec or "") for k, v in variants.items()},
         )
 
-    def _depay(self, payload: bytes, hevc: bool):
+    def _depay(self, payload: bytes, hevc: bool, encrypted: bool):
+        """
+        An encrypted H.264 NAL unit comes with a clear NAL header in front of the encrypted NAL
+        unit, which has its own header. The player drops the clear one in single NAL unit and FU
+        start packets (hik_rtp_process_payload_h264). H.265 and units too short to be encrypted
+        have none (#85).
+        """
         header_size = 2 if hevc else 1
         if len(payload) <= header_size:
             return
@@ -714,11 +720,13 @@ class _RtpDepay:
                     [(payload[0] & 0x81) | (fu_header & 0x3F) << 1, payload[1]]
                 )
             elif fu_header & 0x80:
-                self._au += START_CODE + bytes(
-                    [(payload[0] & 0xE0) | (fu_header & 0x1F)]
-                )
+                self._au += START_CODE
+                if not encrypted:
+                    self._au += bytes([(payload[0] & 0xE0) | (fu_header & 0x1F)])
             self._au += payload[header_size + 1 :]
         else:
+            if encrypted and not hevc and len(payload) > 16:
+                payload = payload[1:]
             self._au += START_CODE + payload
 
 

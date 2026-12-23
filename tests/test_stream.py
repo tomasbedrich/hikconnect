@@ -29,6 +29,9 @@ SPS = bytes([0x67]) + bytes(range(1, 40))
 IDR = bytes([0x65]) + bytes(range(0x80, 0x80 + 60))
 SPS_ENCRYPTED = bytes.fromhex("73c267d155fd6edc07280169dccd0727") + SPS[16:]
 IDR_ENCRYPTED = bytes.fromhex("c47034336aa70f5b8f78852f30a69155") + IDR[16:]
+# the device sends a clear NAL header in front of an encrypted H.264 NAL unit (issue #85)
+SPS_WIRE = SPS[:1] + SPS_ENCRYPTED
+IDR_WIRE = IDR[:1] + IDR_ENCRYPTED
 
 
 @pytest.fixture(autouse=True)
@@ -470,7 +473,7 @@ async def test_rtp_encrypted(monkeypatch, caplog, code):
     packets = [
         bytes([0x90]) + rtp(nal, timestamp)[1:12] + ext + nal
         for timestamp in (0, 3600, 7200)
-        for nal in (SPS_ENCRYPTED, IDR_ENCRYPTED)
+        for nal in (SPS_WIRE, IDR_WIRE)
     ]
     async with FakeCloud(packets, RTP_HEAD) as cloud:
         frames = await collect(live(cloud, code=code), 2)
@@ -645,7 +648,7 @@ def test_depay_h265():
 def test_depay_decrypts_by_last_packet():
     # the player decrypts the whole access unit with the type of its last packet (issue #6)
     depay = stream._RtpDepay("h264", CODE.encode().ljust(32, b"\0"))
-    packets = [(1, SPS_ENCRYPTED, 0), (1, IDR_ENCRYPTED, 1), (2, IDR_ENCRYPTED, 1)]
+    packets = [(1, SPS_ENCRYPTED, 0), (1, IDR_WIRE, 1), (2, IDR_WIRE, 1)]
     packets += [(2, SPS, 0), (3, b"\x61xx", 0)]
     units = [u for t, p, e in packets for u in depay.feed(t, p, e)]
     assert units == [
@@ -655,8 +658,29 @@ def test_depay_decrypts_by_last_packet():
     assert depay.encrypted == 1
 
 
+def test_depay_drops_clear_header_of_encrypted_h264():
+    depay = stream._RtpDepay("h264", CODE.encode().ljust(32, b"\0"))
+    packets = [
+        (1, SPS_WIRE),
+        (1, b"\x68\xee\x3c\x80"),
+    ]  # PPS is too short to be encrypted
+    # a fragmented NAL unit, the start packet has no reconstructed header either
+    indicator = bytes([IDR[0] & 0xE0 | 28])
+    packets += [(1, indicator + b"\x85" + IDR_ENCRYPTED[:30])]
+    packets += [(1, indicator + b"\x45" + IDR_ENCRYPTED[30:]), (2, b"\x61xx")]
+    units = [u for t, p in packets for u in depay.feed(t, p, 1)]
+    assert units == [("h264", 1, SC + SPS + SC + b"\x68\xee\x3c\x80" + SC + IDR)]
+
+
+def test_depay_keeps_h265_header_of_encrypted_units():
+    payload = b"\x26\x01" + BODY[:40]
+    depay = stream._RtpDepay("h265")
+    units = [u for t in (1, 2) for u in depay.feed(t, payload, 1)]
+    assert units == [("h265", 1, SC + payload)]
+
+
 def test_depay_logs_decryption_variants(caplog):
-    # the NAL unit header is in clear and the rest is AES-128 encrypted, signalled as type 2
+    # a NAL unit with a clear header, whose own header is not encrypted either, as type 2
     caplog.set_level(logging.DEBUG)
     key = CODE.encode().ljust(32, b"\0")
 
@@ -669,7 +693,7 @@ def test_depay_logs_decryption_variants(caplog):
     units: list[stream._Unit] = []
     for timestamp in range(5):
         for nal in (SPS, IDR):
-            units += depay.feed(timestamp, encrypt(nal), 2)
+            units += depay.feed(timestamp, b"\x61" + encrypt(nal), 2)
     assert len(units) == 4
     lines = [r.message for r in caplog.records if "valid after" in r.message]
     assert len(lines) == stream.DEBUG_ENCRYPTED_UNITS
