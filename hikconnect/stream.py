@@ -699,8 +699,8 @@ class _RtpDepay:
         """
         An encrypted H.264 NAL unit comes with a clear NAL header in front of the encrypted NAL
         unit, which has its own header. The player drops the clear one in single NAL unit and FU
-        start packets (hik_rtp_process_payload_h264). H.265 and units too short to be encrypted
-        have none (#85).
+        start packets (hik_rtp_process_payload_h264). H.265 has none. Units too short
+        to be encrypted have none either (#85), but some NVRs repeat it for a short SPS/PPS too.
         """
         header_size = 2 if hevc else 1
         if len(payload) <= header_size:
@@ -725,7 +725,8 @@ class _RtpDepay:
                     self._au += bytes([(payload[0] & 0xE0) | (fu_header & 0x1F)])
             self._au += payload[header_size + 1 :]
         else:
-            if encrypted and not hevc and len(payload) > 16:
+            repeated = nal_type in (7, 8) and payload[0] == payload[1]
+            if encrypted and not hevc and (len(payload) > 16 or repeated):
                 payload = payload[1:]
             self._au += START_CODE + payload
 

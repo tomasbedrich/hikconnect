@@ -672,6 +672,20 @@ def test_depay_drops_clear_header_of_encrypted_h264():
     assert units == [("h264", 1, SC + SPS + SC + b"\x68\xee\x3c\x80" + SC + IDR)]
 
 
+def test_depay_drops_repeated_header_of_short_parameter_sets():
+    # some NVRs repeat the header of a PPS too short to be encrypted, others do not (issue #85)
+    pps = b"\x68\xee\x3c\x80"
+    for wire, enc_type, expected in (
+        (pps[:1] + pps, 2, pps),
+        (pps, 2, pps),
+        (pps[:1] + pps, 0, pps[:1] + pps),  # not encrypted, leave it alone
+    ):
+        depay = stream._RtpDepay("h264")
+        packets = [(1, wire), (2, b"\x61xx")]
+        units = [u for t, p in packets for u in depay.feed(t, p, enc_type)]
+        assert units == [("h264", 1, SC + expected)]
+
+
 def test_depay_keeps_h265_header_of_encrypted_units():
     payload = b"\x26\x01" + BODY[:40]
     depay = stream._RtpDepay("h265")
